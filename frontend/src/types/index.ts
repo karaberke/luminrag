@@ -113,6 +113,7 @@ export interface Message {
   content: string
   routing_mode?: RoutingMode
   evidence?: EvidenceChunk[]
+  cited_chunk_ids?: string[]
   reflection?: ReflectionVerdict
   hops?: string[]
   timestamp: Date

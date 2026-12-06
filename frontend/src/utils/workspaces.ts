@@ -1,6 +1,6 @@
 import { zipSync, strFromU8, strToU8 } from 'fflate'
 import { readBoundedArchive, type ArchiveLimits } from './archive'
-import { activeWorkspaceId, cacheAsset, cachePassages, createWorkspace, db, hasPendingOriginals, initializeStorage, preloadSources, selectWorkspace, withOriginalsLock, workspaceGeneration } from '../storage/db'
+import { activeWorkspaceId, cacheAsset, cachePassages, confirmWorkspaceSelection, createWorkspace, db, hasPendingOriginals, initializeStorage, selectionNeedsRestore, selectWorkspace, withOriginalsLock, workspaceGeneration } from '../storage/db'
 import { ApiError, apiJson, apiRequest, registerHydrator } from './api'
 
 const hydration = new Map<string, Promise<void>>()
@@ -20,8 +20,25 @@ function unpackBundle(blob: Blob): Promise<Record<string, Uint8Array>> {
   return blob.arrayBuffer().then((buffer) => readBoundedArchive(new Uint8Array(buffer), BUNDLE_ARCHIVE_LIMITS))
 }
 
+/** A clear in any tab or a selection change invalidates outstanding work on this copy. */
+async function watchWorkspace(id: string) {
+  const generation = workspaceGeneration(id)
+  const record = await db.workspaces.get(id)
+  if (!record) throw new Error('This knowledge base is no longer available on this device.')
+  const assertCurrent = async () => {
+    const current = await db.workspaces.get(id)
+    if (!current || workspaceGeneration(id) !== generation || (current.generation ?? 0) !== (record.generation ?? 0)) {
+      throw new Error('The knowledge base changed during this operation. Please try again.')
+    }
+    return current
+  }
+  return { record, generation, assertCurrent }
+}
+
 export async function loadBundleAssets(blob: Blob, workspaceId = activeWorkspaceId()): Promise<void> {
+  const workspace = await watchWorkspace(workspaceId)
   const entries = await unpackBundle(blob)
+  await workspace.assertCurrent()
   cacheBundleAssets(entries, workspaceId)
 }
 function cacheBundleAssets(entries: Record<string, Uint8Array>, workspaceId: string): void {
@@ -37,64 +54,110 @@ function cacheBundleAssets(entries: Record<string, Uint8Array>, workspaceId: str
   window.dispatchEvent(new Event('lumin-assets-updated'))
 }
 
-export function hydrateWorkspace(id: string): Promise<void> {
-  if (hydration.has(id)) return hydration.get(id)!
+interface LocalRevision {
+  workspace_id: string | null
+  version: number
+}
+
+export async function hydrateWorkspace(id: string, previous?: LocalRevision): Promise<void> {
+  const workspace = await watchWorkspace(id)
+  const { record, generation } = workspace
+  const key = JSON.stringify([id, generation, record.generation ?? 0, previous])
+  const existing = hydration.get(key)
+  if (existing) return existing
   const promise = (async () => {
-    const record = await db.workspaces.get(id)
-    if (!record) throw new Error('This knowledge base is no longer available on this device.')
     const form = new FormData()
     if (record.bundle) form.append('file', record.bundle, 'workspace.lumin')
     else form.append('empty', 'true')
+    if (previous) {
+      if (previous.workspace_id) form.append('previous_workspace_id', previous.workspace_id)
+      form.append('previous_version', String(previous.version))
+    }
     const status = await apiJson<{ version: number }>('/api/workspace/import', { method: 'POST', body: form, workspaceId: id, skipHydrate: true })
-    if (Number.isSafeInteger(status.version) && status.version >= 0) await db.workspaces.update(id, { version: status.version })
-    if (record.bundle && id === activeWorkspaceId()) await loadBundleAssets(record.bundle)
-  })().finally(() => hydration.delete(id))
-  hydration.set(id, promise)
+    const entries = record.bundle && id === activeWorkspaceId() ? await unpackBundle(record.bundle) : undefined
+    await db.transaction('rw', db.workspaces, async () => {
+      const current = await workspace.assertCurrent()
+      if (current.version !== record.version || current.updatedAt !== record.updatedAt) {
+        throw new Error('The saved browser copy changed while it was being restored. Please try again.')
+      }
+      if (Number.isSafeInteger(status.version) && status.version >= 0) await db.workspaces.update(id, { version: status.version })
+    })
+    if (entries && workspaceGeneration(id) === generation) cacheBundleAssets(entries, id)
+  })().finally(() => hydration.delete(key))
+  hydration.set(key, promise)
   return promise
 }
 registerHydrator(hydrateWorkspace)
 
-export async function restoreSelectedWorkspace(previousWorkspace: string | null, hosted: boolean): Promise<string> {
-  // Storage modules can be recreated by HMR while React keeps its old refs.
-  // An uninitialized empty activeId must never count as a workspace switch.
-  await initializeStorage()
-  const id = activeWorkspaceId()
-  await ensureWorkspace(!hosted && previousWorkspace !== null && previousWorkspace !== id, hosted)
-  return id
-}
+// Self-hosted selections share one persistent server workspace. Finish an earlier import
+// before touching that server on behalf of the next selected knowledge base.
+let localRestore: Promise<unknown> = Promise.resolve()
 
-export async function ensureWorkspace(forceImport = false, hosted = true): Promise<void> {
+export async function restoreSelectedWorkspace(previousWorkspace: string | null, hosted: boolean): Promise<string> {
   await initializeStorage()
   const id = activeWorkspaceId()
-  const status = await apiJson<{ loaded: boolean; version: number }>('/api/workspace/status', { skipHydrate: true, workspaceId: id })
-  if (id !== activeWorkspaceId()) return
-  if (!status.loaded || forceImport) { await hydrateWorkspace(id); await saveWorkspaceBundle(id) }
-  else {
-    const record = await db.workspaces.get(id)
-    if (record && !hosted) {
-      // Persistent local data survives a server restart, but its in-memory
-      // revision counter does not. Refresh from that authoritative server;
-      // never replace it with an older browser bundle on ordinary reconnect.
-      await saveWorkspaceBundle(id, { resetFromVersion: record.version })
+  const workspace = await watchWorkspace(id)
+  const restore = async () => {
+    await workspace.assertCurrent()
+    const status = await apiJson<{ loaded?: unknown; workspace_id?: string | null; version: number }>('/api/workspace/status', { skipHydrate: true, workspaceId: id })
+    const current = await workspace.assertCurrent()
+    if (typeof status?.loaded !== 'boolean') throw new Error('The server returned an invalid workspace status.')
+    const switchedLocalWorkspace = !hosted && (selectionNeedsRestore(id) || (previousWorkspace !== null && previousWorkspace !== id))
+    const owner = hosted ? undefined : status.workspace_id
+    if (owner && owner !== id && !switchedLocalWorkspace) {
+      // A fresh browser, or a tab reconnecting, follows the authoritative self-hosted workspace.
+      await db.transaction('rw', db.workspaces, async () => {
+        if (!await db.workspaces.get(owner)) {
+          await db.workspaces.add({ id: owner, name: 'Server knowledge base', version: 0, updatedAt: Date.now() })
+        }
+      })
+      await workspace.assertCurrent()
+      await selectWorkspace(owner)
+      return owner
     }
-    else if (record?.bundle) await loadBundleAssets(record.bundle, id)
-    else if (record) await saveWorkspaceBundle(record.id)
+    if (!status.loaded || (switchedLocalWorkspace && owner !== id)) {
+      if (owner && owner !== id) {
+        const outgoing = await db.workspaces.get(owner)
+        if (!outgoing?.bundle || outgoing.version !== status.version) {
+          throw new Error('Open the active server knowledge base and save its latest changes before switching.')
+        }
+      }
+      await hydrateWorkspace(id, owner === undefined ? undefined : { workspace_id: owner, version: status.version })
+      await workspace.assertCurrent()
+      await saveWorkspaceBundle(id)
+    } else if (!hosted) {
+      // A self-hosted restart keeps the authoritative materials and resets the server revision.
+      await saveWorkspaceBundle(id, { resetFromVersion: current.version })
+    } else if (current.bundle) {
+      await loadBundleAssets(current.bundle, id)
+    } else {
+      await saveWorkspaceBundle(id)
+    }
+    await workspace.assertCurrent()
+    confirmWorkspaceSelection(id)
+    return id
   }
+  if (hosted) return restore()
+  const operation = localRestore.then(restore, restore)
+  localRestore = operation
+  return operation
 }
 
 export function saveWorkspaceBundle(id = activeWorkspaceId(), options?: { resetFromVersion: number }): Promise<void> {
   const generation = workspaceGeneration(id)
-  const operation = (saveQueues.get(id) ?? Promise.resolve()).catch(() => {}).then(() => writeWorkspaceSnapshot(id, generation, options?.resetFromVersion)).finally(() => {
+  const previous = (saveQueues.get(id) ?? Promise.resolve()).catch(() => {})
+  const operation = Promise.all([previous, db.workspaces.get(id)]).then(([, record]) => {
+    if (record) return writeWorkspaceSnapshot(id, generation, record.generation ?? 0, options?.resetFromVersion)
+  }).finally(() => {
     if (saveQueues.get(id) === operation) saveQueues.delete(id)
   })
   saveQueues.set(id, operation)
   return operation
 }
 
-async function writeWorkspaceSnapshot(id: string, generation: number, resetFromVersion?: number): Promise<void> {
+async function writeWorkspaceSnapshot(id: string, generation: number, durableGeneration: number, resetFromVersion?: number): Promise<void> {
   // A self-hosted server has one local workspace; never export it into an inactive browser workspace.
   if (id !== activeWorkspaceId() || generation !== workspaceGeneration(id)) return
-  const durableGeneration = (await db.workspaces.get(id))?.generation ?? 0
   const response = await apiRequest('/api/workspace/export', { workspaceId: id, skipHydrate: true, cache: 'no-store' })
   const bundle = await response.blob()
   const entries = await unpackBundle(bundle)
@@ -113,12 +176,11 @@ async function writeWorkspaceSnapshot(id: string, generation: number, resetFromV
     await db.workspaces.update(id, { bundle, version, updatedAt: Date.now() })
     return true
   })
-  if (!written) return
+  if (!written || generation !== workspaceGeneration(id)) return
   cacheBundleAssets(entries, id)
   window.dispatchEvent(new Event('lumin-workspaces-updated'))
 }
 
-const MISSING_SERVER_CACHE = 'Restore this knowledge base from your browser.'
 const isPlainObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && Object.getPrototypeOf(value) === Object.prototype
 
 /**
@@ -127,24 +189,19 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> => type
  * verify that backup read-only and never import, hydrate or rewrite it here.
  */
 export async function prepareWorkspaceSwitch(id = activeWorkspaceId()): Promise<void> {
-  const generation = workspaceGeneration(id)
-  const durableGeneration = (await db.workspaces.get(id))?.generation ?? 0
+  const workspace = await watchWorkspace(id)
   try {
     await saveWorkspaceBundle(id)
+    await workspace.assertCurrent()
     return
   } catch (error) {
-    if (!(error instanceof ApiError) || error.status !== 409 || error.detail !== MISSING_SERVER_CACHE) throw error
+    if (!(error instanceof ApiError) || !error.workspaceNotLoaded) throw error
     const status = await apiJson<{ loaded?: unknown }>('/api/workspace/status', { workspaceId: id, skipHydrate: true, cache: 'no-store' })
     if (!isPlainObject(status) || status.loaded !== false) throw error
   }
   const invalid = new Error('The saved browser copy could not be verified. Switching was stopped to protect your saved data.')
-  // Any local or cross-tab clear since the baseline must stay cleared.
-  const unchanged = async () => {
-    const record = await db.workspaces.get(id)
-    return record && id === activeWorkspaceId() && generation === workspaceGeneration(id) && (record.generation ?? 0) === durableGeneration ? record : undefined
-  }
-  const record = await unchanged()
-  if (!record?.bundle) throw invalid
+  const record = await workspace.assertCurrent()
+  if (!record.bundle) throw invalid
   let manifest: unknown, graph: unknown
   try {
     const entries = await unpackBundle(record.bundle)
@@ -155,14 +212,48 @@ export async function prepareWorkspaceSwitch(id = activeWorkspaceId()): Promise<
   // Missing format fields match the backend's legacy defaults.
   if (!isPlainObject(manifest) || (manifest.format !== undefined && manifest.format !== 'lumin') || (manifest.version !== undefined && manifest.version !== 1)) throw invalid
   if (!isPlainObject(graph) || !Array.isArray(graph.nodes) || !Array.isArray(graph.edges === undefined ? graph.links : graph.edges)) throw invalid
-  const latest = await unchanged()
+  const latest = await workspace.assertCurrent()
   if (!latest?.bundle || latest.bundle.size !== record.bundle.size || latest.version !== record.version || latest.updatedAt !== record.updatedAt) throw invalid
 }
 
+type WorkspaceDestination = { id: string } | { name: string } | { file: File }
+let switching = false
+
+export async function switchWorkspace(destination: WorkspaceDestination): Promise<void> {
+  if (switching) throw new Error('A knowledge base switch is already in progress.')
+  const previous = activeWorkspaceId()
+  switching = true
+  window.dispatchEvent(new Event('lumin-workspace-changing'))
+  try {
+    // A selection awaiting activation has accepted no edits. A self-hosted server may
+    // still hold the preceding course, so its export cannot be used as this one's backup.
+    if (!selectionNeedsRestore(previous)) {
+      try {
+        await prepareWorkspaceSwitch(previous)
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.code !== 'workspace_inactive' || !('id' in destination)) throw error
+        const status = await apiJson<{ workspace_id?: string }>('/api/workspace/status', { workspaceId: previous, skipHydrate: true })
+        if (status.workspace_id !== destination.id) throw error
+      }
+    }
+    if ('file' in destination) await selectImportedWorkspace(destination.file)
+    else {
+      const id = 'id' in destination ? destination.id : (await createWorkspace(destination.name)).id
+      await selectWorkspace(id, true)
+    }
+  } finally {
+    switching = false
+    if (activeWorkspaceId() === previous) window.dispatchEvent(new Event('lumin-workspace-transition-ended'))
+  }
+}
+
 export function scheduleWorkspaceSave(id = activeWorkspaceId()): void {
+  if (id !== activeWorkspaceId()) return
+  const generation = workspaceGeneration(id)
   clearTimeout(saves.get(id))
   saves.set(id, setTimeout(() => {
     saves.delete(id)
+    if (generation !== workspaceGeneration(id) || selectionNeedsRestore(id)) return
     saveWorkspaceBundle(id).catch((error) => window.dispatchEvent(new CustomEvent('lumin-storage-error', { detail: error instanceof Error ? error.message : 'Could not save this knowledge base to your browser.' })))
   }, 700))
 }
@@ -201,30 +292,33 @@ async function exportCommittedWorkspace(id: string): Promise<void> {
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-export async function importWorkspace(file: File): Promise<void> {
+async function selectImportedWorkspace(file: File): Promise<void> {
   const entries = await unpackBundle(file)
   if (!entries['manifest.json'] || !entries['graph.json']) throw new Error('This file is not a LuminRAG backup.')
   const { browserMetadataSchema } = await import('./validation')
   const browser = browserMetadataSchema.parse(entries['browser.json'] ? JSON.parse(strFromU8(entries['browser.json'])) : { name: file.name.replace(/\.lumin$/i, '').slice(0, 100) || 'Imported knowledge base' })
-  const record = await createWorkspace(browser.name)
-  try {
-    // The server bundle only receives compute data; originals and chats remain local.
-    const computeEntries = Object.fromEntries(Object.entries(entries).filter(([path]) => path !== 'browser.json' && path !== 'quizzes.json' && !path.startsWith('originals/')))
-    const bundle = new Blob([new Uint8Array(zipSync(computeEntries))], { type: 'application/zip' })
+  // Commit the complete browser copy together before changing selection or server contents.
+  const computeEntries = Object.fromEntries(Object.entries(entries).filter(([path]) => path !== 'browser.json' && path !== 'quizzes.json' && !path.startsWith('originals/')))
+  const bundle = new Blob([new Uint8Array(zipSync(computeEntries))], { type: 'application/zip' })
+  const id = await db.transaction('rw', db.workspaces, db.rawFiles, db.chats, async () => {
+    const record = await createWorkspace(browser.name)
     await db.workspaces.update(record.id, { bundle })
-    await hydrateWorkspace(record.id)
-    for (const original of Array.isArray(browser.originals) ? browser.originals : []) {
-      if (typeof original.path !== 'string' || typeof original.name !== 'string' || typeof original.source !== 'string' || !entries[original.path]) continue
-      await db.rawFiles.put({ id: `${record.id}:${original.name}`, workspaceId: record.id,
-        name: original.name, source: original.source, blob: new Blob([new Uint8Array(entries[original.path])], { type: original.type || 'application/octet-stream' }) })
+    for (const original of browser.originals ?? []) {
+      if (!entries[original.path]) continue
+      await db.rawFiles.put({ id: `${record.id}:${original.name}`, workspaceId: record.id, name: original.name,
+        source: original.source, blob: new Blob([new Uint8Array(entries[original.path])], { type: original.type || 'application/octet-stream' }) })
     }
-    if (Array.isArray(browser.chats)) await db.chats.put({ workspaceId: record.id, messages: browser.chats })
-    await selectWorkspace(record.id)
-    await preloadSources()
-    await loadBundleAssets(bundle)
+    if (browser.chats) await db.chats.put({ workspaceId: record.id, messages: browser.chats })
+    return record.id
+  })
+  try {
+    await selectWorkspace(id, true)
   } catch (error) {
-    await db.workspaces.delete(record.id)
-    await db.rawFiles.where('workspaceId').equals(record.id).delete()
+    await db.transaction('rw', db.workspaces, db.rawFiles, db.chats, async () => {
+      await db.workspaces.delete(id)
+      await db.rawFiles.where('workspaceId').equals(id).delete()
+      await db.chats.delete(id)
+    })
     throw error
   }
 }

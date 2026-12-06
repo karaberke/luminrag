@@ -1,17 +1,16 @@
-/** Keep evidence numbering aligned with the API array; invalid citations have no fallback. */
-export function citationIndex(number: number, evidenceCount: number): number | null {
-  return Number.isInteger(number) && number >= 1 && number <= evidenceCount ? number - 1 : null
-}
+import type { Message } from '../types'
 
-export function injectCitationLinks(text: string): string {
-  return text.replace(/\[(\d+)\](?!\(|\[)/g, '[$1](#citation-$1)')
-}
-
-export function citedEvidenceIndices(text: string, evidenceCount: number): Set<number> {
+/** Older saved answers contain only numbered references and their ordered evidence. */
+export function answerCitations({ content, evidence = [], cited_chunk_ids }: Pick<Message, 'content' | 'evidence' | 'cited_chunk_ids'>) {
+  const allowed = cited_chunk_ids === undefined ? undefined : new Set(cited_chunk_ids)
   const indices = new Set<number>()
-  for (const match of text.matchAll(/\[(\d+)\](?!\(|\[)/g)) {
-    const index = citationIndex(Number(match[1]), evidenceCount)
-    if (index !== null) indices.add(index)
-  }
-  return indices
+  const text = content.replace(/\[(\d+)\](?!\(|\[)/g, (marker, digits: string) => {
+    const number = Number(digits)
+    const index = number - 1
+    const passage = evidence[index]
+    if (!passage || (allowed && !allowed.has(passage.id))) return marker
+    indices.add(index)
+    return `[${number}](#citation-${number})`
+  })
+  return { text, indices }
 }

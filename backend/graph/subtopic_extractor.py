@@ -84,9 +84,6 @@ def _extract_for_chunk(
     chunk: Chunk,
     topic_names: list[str],
     cfg: dict,
-    existing_names: list[str],
-    embedder: "Embedder | None",
-    threshold: float,
     max_per_chunk: int,
     resolver: SynonymResolver,
 ) -> list[SubtopicProposal]:
@@ -163,13 +160,11 @@ def extract_subtopics(
     max_per_chunk = int(cfg.get("max_per_chunk", 3))
     max_workers = ingestion_workers(cfg)
 
-    _existing = existing_names or []
-    resolver = SynonymResolver(_existing, embedder, threshold)
+    resolver = SynonymResolver(existing_names or [], embedder, threshold)
 
     def extract(chunk: Chunk) -> list[SubtopicProposal]:
         try:
-            return _extract_for_chunk(chunk, topic_names, cfg, _existing, embedder,
-                                      threshold, max_per_chunk, resolver)
+            return _extract_for_chunk(chunk, topic_names, cfg, max_per_chunk, resolver)
         except Exception as exc:
             logger.warning("Subtopic extraction failed (%s)", type(exc).__name__)
             return []

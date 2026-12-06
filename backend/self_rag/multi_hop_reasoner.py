@@ -50,25 +50,9 @@ Respond with ONLY valid JSON (no markdown fences):
 {{"sub_questions": ["<sub-question 1>", "<sub-question 2>", ...]}}\
 """
 
-# ---------------------------------------------------------------------------
-# LLM callers (same pattern as self_rag_reflector)
-# ---------------------------------------------------------------------------
-
-def _call_ollama(prompt: str, cfg: dict) -> str:
-    return structured(prompt, {**cfg, "provider": "ollama"}, _Decomposition).model_dump_json()
-
-
-def _call_anthropic(prompt: str, cfg: dict) -> str:
-    return structured(prompt, {**cfg, "provider": "anthropic"}, _Decomposition).model_dump_json()
-
 
 def _call_llm(prompt: str, cfg: dict) -> str:
-    provider = cfg.get("provider", "ollama")
-    if provider == "ollama":
-        return _call_ollama(prompt, cfg)
-    if provider == "anthropic":
-        return _call_anthropic(prompt, cfg)
-    return structured(prompt, cfg, _Decomposition).model_dump_json()
+    return structured(prompt, {"provider": "ollama", **cfg}, _Decomposition).model_dump_json()
 
 
 # ---------------------------------------------------------------------------
@@ -164,52 +148,10 @@ def _retrieve_hybrid(
     embedder,
     config: dict,
 ) -> RetrievalResult:
-    """
-    Run dense and graph retrieval, tag each chunk with its retrieval_source
-    in metadata ('dense', 'graph', or 'both' when found by both), then merge.
-    """
+    """Merge dense and graph evidence in retrieval order."""
     dense_result = retrieve_dense(sub_q, vector_index, store, config)
     graph_result = retrieve_graph(sub_q, graph_builder, store, embedder, config)
-
-    graph_ids = {c.id for c in graph_result.chunks}
-    tagged_chunks: list[Chunk] = []
-    seen: set[str] = set()
-
-    for chunk in dense_result.chunks:
-        source = "both" if chunk.id in graph_ids else "dense"
-        tagged_chunks.append(
-            chunk.model_copy(update={"metadata": {**chunk.metadata, "retrieval_source": source}})
-        )
-        seen.add(chunk.id)
-
-    for chunk in graph_result.chunks:
-        if chunk.id not in seen:
-            tagged_chunks.append(
-                chunk.model_copy(update={"metadata": {**chunk.metadata, "retrieval_source": "graph"}})
-            )
-
-    # Merge subgraph data (triples + node keys) from both results
-    seen_triple_keys: set[tuple] = set()
-    seen_node_keys: set[str] = set()
-    merged_triples: list[GraphTriple] = []
-    merged_node_keys: list[str] = []
-
-    for triple in graph_result.subgraph:
-        key = (triple.head, triple.relation, triple.tail)
-        if key not in seen_triple_keys:
-            seen_triple_keys.add(key)
-            merged_triples.append(triple)
-    for nkey in graph_result.subgraph_node_keys:
-        if nkey not in seen_node_keys:
-            seen_node_keys.add(nkey)
-            merged_node_keys.append(nkey)
-
-    return RetrievalResult(
-        chunks=tagged_chunks,
-        subgraph=merged_triples,
-        routing_mode="hybrid",
-        subgraph_node_keys=merged_node_keys,
-    )
+    return _merge_results([dense_result, graph_result])
 
 
 # ---------------------------------------------------------------------------

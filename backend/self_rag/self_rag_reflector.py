@@ -31,7 +31,7 @@ import re
 
 from backend.llm import structured
 from backend.schemas import ReflectionVerdict, RetrievalResult
-from backend.utils.context import format_context as _format_context, generation_context_chars
+from backend.utils.context import PassageContext, format_context as _format_context, generation_context_chars, prepare_context
 
 logger = logging.getLogger(__name__)
 
@@ -199,7 +199,7 @@ def reflect_retrieval(
 
 def reflect_answer(
     question: str,
-    retrieval_result: RetrievalResult,
+    retrieval_result: RetrievalResult | PassageContext,
     answer: str,
     config: dict,
 ) -> ReflectionVerdict:
@@ -220,14 +220,12 @@ def reflect_answer(
         ReflectionVerdict with all four fields populated.
     """
     cfg = config.get("self_rag", {})
-    # The shared generation budget plus the question reproduces generation's view.
-    max_chars = generation_context_chars(question, config)
-    conversation = retrieval_result.routing_mode == "none"
-    context = ("(no source context required)" if conversation
-               else _format_context(retrieval_result, max_chars, question=question))
+    context = retrieval_result
+    if isinstance(context, RetrievalResult):
+        context = prepare_context(context, generation_context_chars(question, config), question=question)
     support_criterion = (
         "For this ordinary conversation, assess factual accuracy using general knowledge. No course-source citation is required."
-        if conversation else
+        if not context.requires_sources else
         "Every factual claim must be supported by the retrieved passages shown here. Mark false for unsupported claims, "
         "contradictions, or invented facts; accurate general background alone cannot supply missing source evidence. "
         "Check mechanisms, causal explanations and automatic actions especially: co-occurrence of a sensor and "
@@ -237,7 +235,7 @@ def reflect_answer(
         "Source numbers refer only to these visible passages."
     )
     prompt = _ANSWER_PROMPT.format(
-        question=question, context=context, answer=answer, support_criterion=support_criterion
+        question=question, context=context.text, answer=answer, support_criterion=support_criterion
     )
 
     try:

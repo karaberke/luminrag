@@ -32,7 +32,7 @@ import numpy as np
 from backend.db.document_store import DocumentStore
 from backend.graph.graph_builder import GraphBuilder
 from backend.retrieval.embedder import Embedder
-from backend.schemas import Chunk, GraphTriple, RetrievalResult
+from backend.schemas import GraphTriple, RetrievalResult
 from backend.utils.query_intent import multi_document_source_limit
 from backend.utils.resources import reserve_model_resource
 from backend.utils.text import node_text as _node_text
@@ -106,10 +106,6 @@ def warm_up(graph: nx.MultiDiGraph, embedder: Embedder) -> None:
                 cache[2].pop(key, None)
         if keys:
             _get_node_embeddings(keys, graph, embedder)
-
-
-def _embed_keys(keys: list[str], graph: nx.MultiDiGraph, embedder: Embedder) -> np.ndarray:
-    return get_node_embeddings(keys, graph, embedder)
 
 
 def get_node_embeddings(keys: list[str], graph: nx.MultiDiGraph, embedder: Embedder) -> np.ndarray:
@@ -198,7 +194,7 @@ def _find_anchors(
     candidate_pool = all_keys
 
     if topic_keys:
-        topic_embs = _embed_keys(topic_keys, graph, embedder)
+        topic_embs = get_node_embeddings(topic_keys, graph, embedder)
         topic_scores = (topic_embs @ q_emb).tolist()
         ranked = sorted(zip(topic_scores, topic_keys), key=lambda x: x[0], reverse=True)
         top_topics = {key for score, key in ranked[:2] if score >= relevance_threshold}
@@ -230,7 +226,7 @@ def _find_anchors(
     if not remaining:
         return string_hits
 
-    name_embs = _embed_keys(remaining, graph, embedder)
+    name_embs = get_node_embeddings(remaining, graph, embedder)
     scores = name_embs @ q_emb
     if key_term_boost > 0:
         boosts = np.array(
@@ -293,7 +289,7 @@ def _find_source_diverse_anchors(
     if not keys:
         return [], {}, {}
     q_lower = query.lower()
-    scores = _embed_keys(keys, graph, embedder) @ query_emb
+    scores = get_node_embeddings(keys, graph, embedder) @ query_emb
     if key_term_boost > 0:
         scores = scores + np.array(
             [key_term_boost if _key_term_hit(graph.nodes[k], q_lower) else 0.0 for k in keys],
@@ -365,7 +361,7 @@ def _bfs(
             break
 
         cand_keys = sorted(candidates)
-        cand_embs = _embed_keys(cand_keys, graph, embedder)
+        cand_embs = get_node_embeddings(cand_keys, graph, embedder)
         scores = (cand_embs @ query_emb).tolist()
 
         ranked = sorted(zip(scores, cand_keys), key=lambda x: x[0], reverse=True)

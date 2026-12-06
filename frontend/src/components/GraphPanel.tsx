@@ -1,21 +1,26 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useStore } from 'zustand'
 import type Sigma from 'sigma'
 import type { GraphData, GraphNode, GraphOp, NodeType } from '../types'
 import { useTheme } from '../theme'
-import { activeGraphTab, collapseGraph, duplicateSuggestionKey, graphTraceKey, hiddenGraphNodes, indexGraph, validDuplicateSuggestions, type DuplicateCandidate, type GraphTabState } from '../utils/graph'
+import { activeGraphTab, collapseGraph, duplicateSuggestionKey, graphTraceKey, hiddenGraphNodes, indexGraph, validDuplicateSuggestions, type DuplicateCandidate, type GraphTab, type GraphTabState } from '../utils/graph'
 import { apiJson, errorMessage } from '../utils/api'
 import { fitGraphBounds } from '../utils/graphViewport'
+import GraphNodeList from './graph/GraphNodeList'
+import './graph/graphPanel.css'
 import ContextMenu from './graph/ContextMenu'
 import type { CanvasMenu } from './graph/GraphCanvas'
 import { applyGraphOps, redoGraphEdit, undoGraphEdit, useGraphStore } from './graph/useGraphStore'
 const GraphCanvas = lazy(() => import('./graph/GraphCanvas'))
 
 interface Props {
+  scope?: GraphTab
+  onScopeChange?: (scope: GraphTab) => void
+  onClose?: () => void
   graph: GraphData; onNodeClick: (node: GraphNode) => void; selectedNodeId: string | null
   maximized?: boolean; onMaximize?: () => void; fullscreen?: boolean; onFullscreen?: () => void
   editMode?: boolean; onEditModeChange?: (value: boolean) => void
   onAddNode?: (payload: { name: string; node_type: NodeType; body?: string; x?: number; y?: number }) => void
-  onDeleteNode?: (id: string) => void
   onConnectNodes?: (source: string, target: string, relation: string) => void
   onViewDetails?: (id: string) => void; active?: boolean
 }
@@ -26,12 +31,17 @@ const CONNECTION_TYPES = [
 ]
 const NODE_TYPES: NodeType[] = ['topic', 'subtopic', 'content', 'note']
 
-export default function GraphPanel({ graph, onNodeClick, selectedNodeId, maximized, onMaximize, fullscreen,
+export default function GraphPanel({ graph, scope, onScopeChange, onClose, onNodeClick, selectedNodeId, maximized, onMaximize, fullscreen,
   onFullscreen, editMode = false, onEditModeChange, onAddNode, onConnectNodes, onViewDetails, active = true }: Props) {
   const { theme } = useTheme()
   const dark = theme === 'dark'
   const [tabState, setTab] = useState<GraphTabState>({ value: 'full', trace: '' })
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
+  const [nodeList, setNodeList] = useState<{ connectFrom: string | null } | null>(null)
+  const optionsRef = useRef<HTMLDetailsElement>(null)
+  const backRef = useRef<HTMLButtonElement>(null)
+  const listButtonRef = useRef<HTMLButtonElement>(null)
+  const connectButtonRef = useRef<HTMLButtonElement>(null)
   const [expandedAll, setExpandedAll] = useState(false)
   const [neighborMode, setNeighborMode] = useState(false)
   const [spacing, setSpacing] = useState(1)
@@ -40,7 +50,6 @@ export default function GraphPanel({ graph, onNodeClick, selectedNodeId, maximiz
   const [menu, setMenu] = useState<CanvasMenu | null>(null)
   const [edge, setEdge] = useState<{ source: string; target: string } | null>(null)
   const [relation, setRelation] = useState('RELATED_TO')
-  const [connectFrom, setConnectFrom] = useState<string | null>(null)
   const [addForm, setAddForm] = useState(false)
   const [newName, setNewName] = useState('')
   const [newType, setNewType] = useState<NodeType>('note')
@@ -50,11 +59,16 @@ export default function GraphPanel({ graph, onNodeClick, selectedNodeId, maximiz
   const [promptDialog, setPromptDialog] = useState<{ title: string; value: string; submit: (value: string) => void } | null>(null)
   const rendererRef = useRef<Sigma | null>(null)
   const duplicatesRequest = useRef<AbortController | null>(null)
-  const selectedIds = useGraphStore((state) => state.selectedIds)
+  const [lassoIds, setLassoIds] = useState<string[]>([])
   const busy = useGraphStore((state) => state.busy)
   const stepCount = useGraphStore((state) => state.steps.length)
-  const highlightedKey = graphTraceKey(graph)
-  const tab = activeGraphTab(graph, tabState)
+  const tab = scope ?? activeGraphTab(graph, tabState)
+  const redoAvailable = useStore(useGraphStore.temporal, (state) => state.futureStates.length > 0)
+  const selectScope = (value: GraphTab) => {
+    setTab({ value, trace: graphTraceKey(graph) })
+    onScopeChange?.(value)
+    setMenu(null)
+  }
   const hasGraphTrace = graph.nodes.some((node) => node.highlighted)
   const index = useMemo(() => indexGraph(graph), [graph])
   const duplicatesOpen = duplicates !== null
@@ -69,22 +83,48 @@ export default function GraphPanel({ graph, onNodeClick, selectedNodeId, maximiz
     const shown = new Set(visible.filteredNodes.map((node) => node.id))
     return hiddenGraphNodes(graph, shown, tab)
   }, [graph, visible, tab])
+  const visibleNodes = useMemo(() => graph.nodes.filter((node) => !hiddenIds.has(node.id)), [graph.nodes, hiddenIds])
+  const selectedIds = useMemo(() => lassoIds.filter(id => editMode && index.nodes.has(id) && !hiddenIds.has(id)), [lassoIds, editMode, index, hiddenIds])
+  // Hiding a node ends its selection, even if the same node becomes visible again.
+  if (selectedIds.length !== lassoIds.length) setLassoIds(selectedIds)
+  const pickedNode = selectedNodeId && !hiddenIds.has(selectedNodeId) ? index.nodes.get(selectedNodeId) : undefined
   const visibleEdgeCount = useMemo(() => graph.edges.filter((edge) => !hiddenIds.has(edge.source) && !hiddenIds.has(edge.target)).length, [graph.edges, hiddenIds])
   const run = useCallback(async (operation: () => Promise<void>) => {
     setError(null)
     try { await operation() } catch (cause) { setError(errorMessage(cause)) }
   }, [])
   const mutate = (ops: GraphOp[]) => { run(() => applyGraphOps(ops)); setMenu(null) }
-  const beginConnect = useCallback((source: string, target: string) => { setEdge({ source, target }); setRelation('RELATED_TO') }, [])
+  const beginConnect = useCallback((source: string, target: string) => {
+    setMenu(null)
+    setNodeList(null)
+    setEdge({ source, target })
+    setRelation('RELATED_TO')
+  }, [])
+  const chooseTarget = (id: string) => {
+    setMenu(null)
+    setEdge(null)
+    setNodeList({ connectFrom: id })
+  }
+  const closeList = () => {
+    setNodeList(null)
+    const trigger = nodeList?.connectFrom ? connectButtonRef.current : listButtonRef.current
+    trigger?.focus({ preventScroll: true })
+  }
+  const closeMenu = useCallback(() => setMenu(null), [])
   const openContext = useCallback((value: CanvasMenu) => {
     const size = rendererRef.current?.getDimensions() ?? { width: 300, height: 400 }
     setMenu({ ...value, left: Math.min(value.left, size.width - 180), top: Math.min(value.top, size.height - 260) })
   }, [])
   const clickNode = useCallback((node: GraphNode) => {
     setMenu(null)
-    if (connectFrom && connectFrom !== node.id) { beginConnect(connectFrom, node.id); setConnectFrom(null) }
+    if (nodeList?.connectFrom) {
+      if (nodeList.connectFrom !== node.id) beginConnect(nodeList.connectFrom, node.id)
+      return
+    }
+    setNodeList(null)
+    if (nodeList && onViewDetails) onViewDetails(node.id)
     else onNodeClick(node)
-  }, [connectFrom, beginConnect, onNodeClick])
+  }, [nodeList, beginConnect, onNodeClick, onViewDetails])
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
       if (!active || !editMode || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'z') return
@@ -95,8 +135,19 @@ export default function GraphPanel({ graph, onNodeClick, selectedNodeId, maximiz
     window.addEventListener('keydown', keydown)
     return () => window.removeEventListener('keydown', keydown)
   }, [active, editMode, run])
-  const button = `rounded-lg border px-2 py-1 text-[11px] transition-colors disabled:opacity-40 ${dark ? 'border-slate-700 hover:border-indigo-500 text-slate-400' : 'border-slate-300 hover:border-indigo-400 text-slate-600'}`
-  const menuButton = 'block w-full text-left px-3 py-1.5 rounded-md hover:bg-indigo-500/15'
+  useEffect(() => { backRef.current?.focus({ preventScroll: true }) }, [])
+  const toggleEditing = () => {
+    onEditModeChange?.(!editMode)
+    if (optionsRef.current) optionsRef.current.open = false
+    setMenu(null)
+    setAddForm(false)
+    setDuplicates(null)
+    if (nodeList?.connectFrom) setNodeList({ connectFrom: null })
+    setEdge(null)
+    setPromptDialog(null)
+  }
+  const button = 'graph-button'
+  const menuButton = 'graph-action'
   const menuNode = menu?.node ? index.nodes.get(menu.node) : undefined
   const ask = (title: string, value: string, submit: (value: string) => void) => { setMenu(null); setPromptDialog({ title, value, submit }) }
   const toggleCollapse = (id: string) => {
@@ -131,8 +182,7 @@ export default function GraphPanel({ graph, onNodeClick, selectedNodeId, maximiz
       if (rendererRef.current !== renderer) return
       // WebGL's drawing buffer is cleared between frames; capture directly after drawing.
       renderer.refresh()
-      const canvas = renderer.getContainer().querySelector('canvas')
-      canvas?.toBlob((blob) => {
+      renderer.getStageCanvas().toBlob((blob) => {
         if (!blob) return
         const url = URL.createObjectURL(blob), link = document.createElement('a')
         link.href = url; link.download = 'luminrag-graph.png'; link.click()
@@ -140,46 +190,181 @@ export default function GraphPanel({ graph, onNodeClick, selectedNodeId, maximiz
       })
     })
   }
-  return <div className="lumin-graph-panel flex flex-col h-full min-h-64 overflow-hidden">
-    <div className={`lumin-graph-tabs flex items-center gap-1 p-2 border-b ${dark ? 'border-slate-800' : 'border-slate-200'}`}>
-      {(['full', 'subgraph'] as const).map((value) => <button key={value} className={`${button} ${tab === value ? 'bg-indigo-500/15 border-indigo-500' : ''}`} onClick={() => setTab({ value, trace: highlightedKey })}>{value === 'full' ? 'Full Graph' : 'Subgraph'}</button>)}
-      <button className={`${button} ml-auto`} onClick={onMaximize} title={maximized ? 'Shrink graph' : 'Widen graph'}>↔</button>
-      <button className={button} onClick={onFullscreen} title={fullscreen ? 'Exit full screen' : 'Full screen'}>⛶</button>
-      <button className={button} onClick={savePng} title="Export graph image">PNG</button>
+  const closeOptions = () => {
+    if (optionsRef.current) {
+      optionsRef.current.open = false
+      optionsRef.current.querySelector('summary')?.focus({ preventScroll: true })
+    }
+  }
+  const collapseTopics = () => {
+    if (effectiveCollapsed.size) {
+      setExpandedAll(true)
+      setCollapsed(new Set())
+    } else {
+      setCollapsed(new Set(graph.nodes.filter((node) => node.node_type === 'topic').map((node) => node.id)))
+    }
+    closeOptions()
+  }
+  const commitSpacing = () => {
+    if (committedSpacing !== spacing) {
+      setCommittedSpacing(spacing)
+      setLayoutRevision((value) => value + 1)
+    }
+  }
+  const addChild = (parent: GraphNode, name: string) => {
+    const id = crypto.randomUUID()
+    const type = parent.node_type === 'topic' ? 'subtopic' : 'content'
+    mutate([
+      { op: 'add_node', node: { id, name, node_type: type } },
+      { op: 'add_edge', edge: { source: parent.id, target: id, relation: type === 'subtopic' ? 'HAS_SUBTOPIC' : 'HAS_CONTENT' } },
+    ])
+  }
+  return <section className="graph-panel" aria-label="Knowledge graph">
+    <header className="graph-header">
+      {onClose && <button ref={backRef} type="button" aria-label="Back to conversation" className={button} onClick={onClose}>‹ Back</button>}
+      <h2>Knowledge graph</h2>
+      {onEditModeChange && <button type="button" className={`${button} graph-trailing`} aria-pressed={editMode} onClick={toggleEditing}>{editMode ? 'Done' : 'Edit'}</button>}
+    </header>
+    <div className="graph-tools">
+      <div className="graph-scopes" role="group" aria-label="Graph scope">
+        <button type="button" aria-pressed={tab === 'full'} onClick={() => selectScope('full')}>Full graph</button>
+        <button type="button" aria-pressed={tab === 'subgraph'} disabled={!hasGraphTrace && tab !== 'subgraph'} onClick={() => selectScope('subgraph')}>This answer</button>
+      </div>
+      <button type="button" className={`${button} graph-trailing`} disabled={!visibleNodes.length}
+        onClick={() => { if (rendererRef.current) fitGraphBounds(rendererRef.current, { preserveScale: true }) }}>Fit</button>
+      <details className="graph-options" ref={optionsRef} onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); closeOptions() } }}
+        onBlur={(event) => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget as Node)) event.currentTarget.open = false }}>
+        <summary className={button} aria-label="More graph options">More</summary>
+        <div className="graph-options-body">
+          {onMaximize && <button type="button" className="graph-widen" onClick={() => { onMaximize(); closeOptions() }}>{maximized ? 'Narrow panel' : 'Widen panel'}</button>}
+          {onFullscreen && <button type="button" className="graph-widen" onClick={() => { onFullscreen(); closeOptions() }}>{fullscreen ? 'Exit full screen' : 'Full screen'}</button>}
+          <button type="button" disabled={!graph.nodes.length} onClick={collapseTopics}>{effectiveCollapsed.size ? 'Expand topics' : 'Collapse topics'}</button>
+          <label>Node spacing <input type="range" aria-label="Graph spacing" min="0.3" max="3" step="0.1" value={spacing}
+            onChange={(event) => setSpacing(Number(event.target.value))} onPointerUp={commitSpacing} onKeyUp={commitSpacing} onBlur={commitSpacing} /></label>
+          <button type="button" disabled={!graph.nodes.length} onClick={() => { savePng(); closeOptions() }}>Export PNG</button>
+        </div>
+      </details>
     </div>
-    <div className="lumin-graph-controls flex flex-wrap items-center gap-1.5 p-2 border-b border-slate-500/15">
-      <button className={`${button} ${editMode ? 'bg-indigo-500/15' : ''}`} onClick={() => onEditModeChange?.(!editMode)}>{editMode ? 'Editing on' : 'Edit graph'}</button>
-      <button className={button} onClick={() => setNeighborMode(!neighborMode)} disabled={!selectedNodeId}>{neighborMode ? 'All nodes' : 'Neighbors'}</button>
-      <button className={button} onClick={() => { if (effectiveCollapsed.size) { setExpandedAll(true); setCollapsed(new Set()) } else setCollapsed(new Set(graph.nodes.filter((node) => node.node_type === 'topic').map((node) => node.id))) }}>{effectiveCollapsed.size ? 'Expand topics' : 'Collapse topics'}</button>
-      <button className={button} onClick={() => { if (rendererRef.current) fitGraphBounds(rendererRef.current, { preserveScale: true }) }}>Fit</button>
-      {editMode && <><button className={button} onClick={() => setAddForm(!addForm)}>+ Node</button><button className={button} disabled={busy || stepCount === 0} onClick={() => run(undoGraphEdit)}>Undo</button><button className={button} disabled={busy} onClick={() => run(redoGraphEdit)}>Redo</button><button className={button} onClick={showDuplicates}>Duplicates</button></>}
-      <label className="flex items-center gap-1 text-[10px] text-slate-500">Spacing <input aria-label="Graph spacing" type="range" min="0.3" max="3" step="0.1" value={spacing} onChange={(event) => setSpacing(Number(event.target.value))} onPointerUp={() => { setCommittedSpacing(spacing); setLayoutRevision((value) => value + 1) }} onKeyUp={() => { setCommittedSpacing(spacing); setLayoutRevision((value) => value + 1) }} className="w-16 accent-indigo-500" /></label>
-    </div>
-    {error && <p role="alert" className="text-xs text-red-500 p-2">{error}</p>}
-    {connectFrom && <p className="text-xs text-indigo-400 p-2">Select the target node. <button onClick={() => setConnectFrom(null)}>Cancel</button></p>}
-    {editMode && <p className="px-2 py-1 text-[10px] text-slate-500">Drag to move · Shift+drag to connect · Ctrl+drag to select · right-click for actions</p>}
-    {selectedIds.length > 0 && editMode && <div className="flex gap-2 items-center px-2 py-1.5 text-xs bg-indigo-500/10"><span>{selectedIds.length} selected</span><button className={button} onClick={() => { mutate(selectedIds.map((id) => ({ op: 'delete_node', id }))); useGraphStore.getState().setSelection([]) }}>Delete</button><button className={button} disabled={selectedIds.length < 2} onClick={() => { const keep = selectedIds[0]; mutate(selectedIds.slice(1).map((drop) => ({ op: 'merge_nodes', keep, drop }))); useGraphStore.getState().setSelection([keep]) }}>Merge</button><button className={button} onClick={() => useGraphStore.getState().setSelection([])}>Clear</button></div>}
-    {editMode && addForm && <form className="p-2 flex flex-wrap gap-2" onSubmit={(event) => { event.preventDefault(); if (!newName.trim()) return; onAddNode?.({ name: newName.trim(), node_type: newType, ...(newType === 'note' ? { body: '' } : {}) }); setNewName(''); setAddForm(false) }}><input autoFocus aria-label="Node name" placeholder="Node title" value={newName} onChange={(event) => setNewName(event.target.value)} className="border border-slate-500/30 bg-transparent rounded-lg text-xs p-1.5 flex-1 min-w-20" /><select aria-label="Node type" value={newType} onChange={(event) => setNewType(event.target.value as NodeType)} className="bg-transparent text-xs">{NODE_TYPES.map((type) => <option key={type} className="text-slate-900">{type}</option>)}</select><button className={button}>Add</button></form>}
-    <p className="px-3 py-1 text-[10px] text-slate-500">Zoom in for more names · select a node for details.</p>
-    <div className="relative flex-1 min-h-48" onClick={() => { if (menu) setMenu(null) }}>
-      {tab === 'subgraph' && !hasGraphTrace && graph.nodes.length > 0 && <div role="status" className="absolute inset-0 z-10 flex items-center justify-center text-center text-xs text-slate-500 p-6 pointer-events-none">No graph evidence for this answer. Choose Graph or Hybrid to retrieve a subgraph.</div>}
-      {graph.nodes.length === 0 ? <div className="lumin-graph-empty absolute inset-0 flex flex-col items-center justify-center gap-2 text-xs text-slate-500"><span>Upload material or add your first note.</span>{editMode && <button className={button} onClick={() => newNote()}>New note</button>}</div> : <Suspense fallback={<div className="p-4 text-xs text-slate-500">Loading graph…</div>}><GraphCanvas data={graph} dark={dark} editMode={editMode} selectedNodeId={selectedNodeId} hiddenIds={hiddenIds} neighborMode={neighborMode} spacing={committedSpacing} layoutRevision={layoutRevision} active={active} onNodeClick={clickNode} onContext={openContext} onConnect={beginConnect} rendererRef={rendererRef} /></Suspense>}
-      {menu && <ContextMenu left={menu.left} top={menu.top} dark={dark}>
+    {editMode && <div className="graph-row graph-editing" role="group" aria-label="Edit graph">
+      <button type="button" className={button} aria-expanded={addForm} onClick={() => setAddForm(!addForm)}>Add node</button>
+      <button type="button" className={button} disabled={busy || !stepCount} onClick={() => run(undoGraphEdit)}>Undo</button>
+      <button type="button" className={button} disabled={busy || !redoAvailable} onClick={() => run(redoGraphEdit)}>Redo</button>
+      <button type="button" className={button} disabled={!graph.nodes.length} onClick={showDuplicates}>Duplicates</button>
+    </div>}
+    {error && <p role="alert" className="graph-alert">{error}</p>}
+    {selectedIds.length > 0 && editMode && <div className="graph-row graph-selection">
+      <span>{selectedIds.length} selected</span>
+      <button className={button} disabled={busy} onClick={() => { mutate(selectedIds.map((id) => ({ op: 'delete_node', id }))); setLassoIds([]) }}>Delete</button>
+      <button className={button} disabled={busy || selectedIds.length < 2} onClick={() => {
+        const keep = selectedIds[0]
+        mutate(selectedIds.slice(1).map((drop) => ({ op: 'merge_nodes', keep, drop })))
+        setLassoIds([keep])
+      }}>Merge</button>
+      <button className={button} onClick={() => setLassoIds([])}>Clear</button>
+    </div>}
+    {editMode && addForm && <form className="graph-row graph-editing" onSubmit={(event) => {
+      event.preventDefault()
+      if (!newName.trim()) return
+      onAddNode?.({ name: newName.trim(), node_type: newType, ...(newType === 'note' ? { body: '' } : {}) })
+      setNewName('')
+      setAddForm(false)
+    }}>
+      <input autoFocus aria-label="Node name" placeholder="Node title" value={newName} onChange={(event) => setNewName(event.target.value)} />
+      <select aria-label="Node type" value={newType} onChange={(event) => setNewType(event.target.value as NodeType)}>{NODE_TYPES.map((type) => <option key={type}>{type}</option>)}</select>
+      <button className={button} disabled={busy || !newName.trim()}>Add</button>
+    </form>}
+    {pickedNode && <div className="graph-row graph-selection" aria-label={`Actions for ${pickedNode.name}`}>
+      <button className={button} aria-pressed={neighborMode} onClick={() => setNeighborMode(!neighborMode)}>Neighbors</button>
+      {editMode && <button ref={connectButtonRef} className={button} disabled={visibleNodes.length < 2 || busy} onClick={() => chooseTarget(pickedNode.id)}>Connect…</button>}
+      <button className={button} onClick={() => setMenu({ node: pickedNode.id, top: 4, left: 4, x: pickedNode.x ?? 0, y: pickedNode.y ?? 0 })}>Node actions</button>
+    </div>}
+    <div className="graph-stage">
+      {tab === 'subgraph' && !hasGraphTrace && graph.nodes.length > 0 &&
+        <div role="status" className="graph-empty">No graph evidence for this answer. Choose Full graph to explore your materials.</div>}
+      {graph.nodes.length === 0
+        ? <div className="graph-empty"><p>Add materials or create your first note to start a graph.</p>
+          {editMode && <button className={button} onClick={() => newNote()}>New note</button>}</div>
+        : <Suspense fallback={<div className="graph-empty">Loading graph…</div>}>
+          <GraphCanvas data={graph} dark={dark} editMode={editMode} selectedNodeId={selectedNodeId} hiddenIds={hiddenIds}
+            selectedIds={selectedIds} onLassoChange={setLassoIds}
+            neighborMode={neighborMode && !!pickedNode} spacing={committedSpacing} layoutRevision={layoutRevision} active={active}
+            onNodeClick={clickNode} onContext={openContext} onConnect={beginConnect} rendererRef={rendererRef} />
+        </Suspense>}
+      {nodeList && <GraphNodeList key={nodeList.connectFrom ?? 'browse'} nodes={visibleNodes} selectedId={selectedNodeId} connectFrom={nodeList.connectFrom} onChoose={clickNode} onClose={closeList} />}
+      {menu && <ContextMenu left={menu.left} top={menu.top} onClose={closeMenu}>
         {menuNode ? <>
-          <button role="menuitem" className={menuButton} onClick={() => { onViewDetails?.(menuNode.id); setMenu(null) }}>View / edit content</button>
-          {menuNode.node_type === 'topic' && <button role="menuitem" className={menuButton} onClick={() => toggleCollapse(menuNode.id)}>{effectiveCollapsed.has(menuNode.id) ? 'Expand' : 'Collapse'}</button>}
-          {editMode && <><button role="menuitem" className={menuButton} onClick={() => ask('Node name', menuNode.name, (name) => mutate([{ op: 'update_node', id: menuNode.id, updates: { name } }]))}>Rename</button>
-          <label className={`${menuButton} flex gap-2 items-center`}>Change type<select value={menuNode.node_type} className="bg-transparent" onChange={(event) => mutate([{ op: 'update_node', id: menuNode.id, updates: { node_type: event.target.value } }])}>{NODE_TYPES.map((type) => <option key={type} className="text-slate-900">{type}</option>)}</select></label>
-          <button role="menuitem" className={menuButton} onClick={() => ask('Child title', '', (name) => { const id = crypto.randomUUID(), type = menuNode.node_type === 'topic' ? 'subtopic' : 'content'; mutate([{ op: 'add_node', node: { id, name, node_type: type } }, { op: 'add_edge', edge: { source: menuNode.id, target: id, relation: type === 'subtopic' ? 'HAS_SUBTOPIC' : 'HAS_CONTENT' } }]) })}>Add child</button>
-          <button role="menuitem" className={menuButton} onClick={() => { setConnectFrom(menuNode.id); setMenu(null) }}>Connect to…</button><button role="menuitem" className={menuButton} onClick={() => newNote(menuNode)}>Add linked note</button>
-          <button role="menuitem" className={menuButton} onClick={() => ask('Merge into node (name or ID)', '', (target) => { const keep = graph.nodes.find((node) => node.id === target || node.name.toLowerCase() === target.toLowerCase()); if (keep && keep.id !== menuNode.id) mutate([{ op: 'merge_nodes', keep: keep.id, drop: menuNode.id }]); else setError('Choose an existing, different node.') })}>Merge with…</button>
-          <button role="menuitem" className={`${menuButton} text-red-500`} onClick={() => mutate([{ op: 'delete_node', id: menuNode.id }])}>Delete</button></>}
-        </> : editMode ? <button role="menuitem" className={menuButton} onClick={() => newNote()}>New note here</button> : <span className="block p-2 text-slate-500">Enable editing to add notes.</span>}
+          <button className={menuButton} onClick={() => { onViewDetails?.(menuNode.id); setMenu(null) }}>View details</button>
+          {menuNode.node_type === 'topic' && <button className={menuButton} onClick={() => { toggleCollapse(menuNode.id); setMenu(null) }}>{effectiveCollapsed.has(menuNode.id) ? 'Expand topic' : 'Collapse topic'}</button>}
+          {editMode && <>
+            <button className={menuButton} onClick={() => ask('Node name', menuNode.name, (name) => mutate([{ op: 'update_node', id: menuNode.id, updates: { name } }]))}>Rename</button>
+            <label className={menuButton}>Node type <select value={menuNode.node_type} onChange={(event) => mutate([{ op: 'update_node', id: menuNode.id, updates: { node_type: event.target.value } }])}>
+              {NODE_TYPES.map((type) => <option key={type}>{type}</option>)}</select></label>
+            <button className={menuButton} onClick={() => ask('Child title', '', (name) => addChild(menuNode, name))}>Add child</button>
+            <button className={menuButton} disabled={visibleNodes.length < 2} onClick={() => chooseTarget(menuNode.id)}>Connect to…</button>
+            <button className={menuButton} onClick={() => newNote(menuNode)}>Add linked note</button>
+            <button className={menuButton} onClick={() => ask('Merge into node (name or ID)', '', (target) => {
+              const keep = graph.nodes.find((node) => node.id === target || node.name.toLowerCase() === target.toLowerCase())
+              if (keep && keep.id !== menuNode.id) mutate([{ op: 'merge_nodes', keep: keep.id, drop: menuNode.id }])
+              else setError('Choose an existing, different node.')
+            })}>Merge with…</button>
+            <button className={menuButton} onClick={() => mutate([{ op: 'delete_node', id: menuNode.id }])}>Delete node</button>
+          </>}
+        </> : editMode ? <button className={menuButton} onClick={() => newNote()}>New note here</button> : <p>Choose Edit to add a note.</p>}
       </ContextMenu>}
-      {duplicates !== null && <div className={`absolute inset-y-0 right-0 w-72 max-w-full z-20 border-l p-3 overflow-auto text-xs ${dark ? 'bg-slate-900 border-slate-700' : 'bg-white border-slate-200'}`}><div className="flex justify-between mb-3"><strong>Possible duplicates</strong><button aria-label="Close duplicate suggestions" onClick={() => setDuplicates(null)}>×</button></div>{duplicatesLoading ? <p role="status" className="text-slate-500">Updating duplicate suggestions…</p> : currentDuplicates.length === 0 && <p className="text-slate-500">No duplicate suggestions.</p>}{currentDuplicates.map((pair) => <div key={`${pair.keep}:${pair.drop}`} className="mb-3 rounded-lg border border-slate-500/20 p-2"><p>{index.nodes.get(pair.keep)!.name} ↔ {index.nodes.get(pair.drop)!.name}</p><p className="text-slate-500 mt-1">{Math.round(pair.similarity * 100)}% similarity</p><button className={`${button} mt-2`} disabled={!editMode || busy || duplicatesLoading} onClick={() => { run(async () => { await applyGraphOps([{ op: 'merge_nodes', keep: pair.keep, drop: pair.drop }]); setDuplicates((previous) => previous?.filter((candidate) => candidate.keep !== pair.drop && candidate.drop !== pair.drop) ?? null) }) }}>Merge</button></div>)}</div>}
-      {editMode && edge && <form className={`absolute left-3 right-3 bottom-3 z-30 rounded-xl border p-3 text-xs shadow-xl space-y-2 ${dark ? 'bg-slate-900 border-slate-600' : 'bg-white border-slate-200'}`} onSubmit={(event) => { event.preventDefault(); onConnectNodes?.(edge.source, edge.target, relation); setEdge(null) }}><p>{index.nodes.get(edge.source)?.name} {relation === 'RELATED_TO' ? '—' : '→'} {index.nodes.get(edge.target)?.name}</p><select aria-label="Connection type" value={relation} onChange={(event) => setRelation(event.target.value)} className="bg-transparent w-full border border-slate-500/30 rounded p-1">{CONNECTION_TYPES.map(({ value, title }) => <option key={value} value={value} className="text-slate-900">{title}</option>)}</select><div className="flex gap-2"><button className={button}>Connect</button><button className={button} type="button" onClick={() => setEdge(null)}>Cancel</button></div></form>}
+      {duplicates !== null && <section className="graph-browser" aria-label="Possible duplicates">
+        <div className="graph-row"><h3>Possible duplicates</h3><button className={`${button} graph-trailing`} onClick={() => setDuplicates(null)}>Close</button></div>
+        {duplicatesLoading ? <p role="status">Updating duplicate suggestions…</p> : currentDuplicates.length === 0 && <p>No duplicate suggestions.</p>}
+        <div className="graph-browser-results">{currentDuplicates.map((pair) => <div key={JSON.stringify([pair.keep, pair.drop])} className="graph-duplicate">
+          <p>{index.nodes.get(pair.keep)!.name} ↔ {index.nodes.get(pair.drop)!.name}</p>
+          <small>{Math.round(pair.similarity * 100)}% similarity</small>
+          <button className={button} disabled={!editMode || busy || duplicatesLoading} onClick={() => run(async () => {
+            await applyGraphOps([{ op: 'merge_nodes', keep: pair.keep, drop: pair.drop }])
+            setDuplicates((previous) => previous?.filter((candidate) => candidate.keep !== pair.drop && candidate.drop !== pair.drop) ?? null)
+          })}>Merge</button>
+        </div>)}</div>
+      </section>}
+      {editMode && edge && <form className="graph-connection" onSubmit={(event) => {
+        event.preventDefault()
+        onConnectNodes?.(edge.source, edge.target, relation)
+        setEdge(null)
+        connectButtonRef.current?.focus({ preventScroll: true })
+      }}>
+        <strong>{index.nodes.get(edge.source)?.name} {relation === 'RELATED_TO' ? '—' : '→'} {index.nodes.get(edge.target)?.name}</strong>
+        <label>Connection type <select autoFocus value={relation} onChange={(event) => setRelation(event.target.value)}>
+          {CONNECTION_TYPES.map(({ value, title }) => <option key={value} value={value}>{title}</option>)}</select></label>
+        <div className="graph-row"><button className={button} disabled={busy}>Connect</button><button className={button} type="button" onClick={() => { setEdge(null); connectButtonRef.current?.focus() }}>Cancel</button></div>
+      </form>}
     </div>
-    {editMode && promptDialog && <div className="fixed inset-0 z-[80] bg-black/50 flex items-center justify-center p-4" onClick={() => setPromptDialog(null)}><form role="dialog" aria-modal="true" aria-labelledby="graph-dialog-title" onClick={(event) => event.stopPropagation()} onSubmit={(event) => { event.preventDefault(); const value = promptDialog.value.trim(); if (!value) return; promptDialog.submit(value); setPromptDialog(null) }} className={`w-full max-w-sm rounded-xl border p-5 shadow-xl space-y-3 ${dark ? 'bg-slate-900 border-slate-600' : 'bg-white border-slate-200'}`}><h3 id="graph-dialog-title" className="font-semibold text-sm">{promptDialog.title}</h3><input autoFocus aria-label={promptDialog.title} value={promptDialog.value} onChange={(event) => setPromptDialog({ ...promptDialog, value: event.target.value })} className="w-full rounded-lg border border-slate-500/40 bg-transparent p-2 text-sm" /><div className="flex justify-end gap-2"><button type="button" className={button} onClick={() => setPromptDialog(null)}>Cancel</button><button type="submit" className={`${button} bg-indigo-500/20`} disabled={!promptDialog.value.trim()}>Save</button></div></form></div>}
-    <div className="px-2 py-1 text-[10px] text-slate-500 border-t border-slate-500/15 flex gap-3"><span>{graph.nodes.length - hiddenIds.size} nodes · {visibleEdgeCount} edges</span><span className="text-amber-500">■ Notes</span><span className="ml-auto">{busy ? 'Saving…' : 'WebGL 2'}</span></div>
-  </div>
+    {editMode && promptDialog && <GraphNameDialog title={promptDialog.title} initialValue={promptDialog.value} submit={promptDialog.submit} onClose={() => setPromptDialog(null)} />}
+    <footer className="graph-footer">
+      <button ref={listButtonRef} type="button" className={button} disabled={!visibleNodes.length} aria-expanded={nodeList !== null}
+        onClick={() => { setNodeList(nodeList ? null : { connectFrom: null }); setMenu(null); setDuplicates(null); setEdge(null) }}>Browse nodes</button>
+      <span>{busy ? 'Saving…' : `${visibleNodes.length} ${visibleNodes.length === 1 ? 'node' : 'nodes'} · ${visibleEdgeCount} ${visibleEdgeCount === 1 ? 'edge' : 'edges'}`}</span>
+    </footer>
+  </section>
+}
+
+function GraphNameDialog({ title, initialValue, submit, onClose }: {
+  title: string; initialValue: string; submit: (value: string) => void; onClose: () => void
+}) {
+  const [value, setValue] = useState(initialValue)
+  const dialog = useRef<HTMLDialogElement>(null)
+  useEffect(() => {
+    const element = dialog.current
+    element?.showModal()
+    return () => element?.close()
+  }, [])
+  const name = value.trim()
+  return <dialog ref={dialog} aria-labelledby="graph-dialog-title" className="graph-name-dialog" onCancel={onClose}>
+    <form onSubmit={(event) => {
+      event.preventDefault()
+      if (!name) return
+      submit(name)
+      onClose()
+    }}>
+      <h3 id="graph-dialog-title">{title}</h3>
+      <input autoFocus aria-label={title} value={value} onChange={(event) => setValue(event.target.value)} />
+      <div className="graph-row"><button type="submit" className="graph-button" disabled={!name}>Save</button><button type="button" className="graph-button" onClick={onClose}>Cancel</button></div>
+    </form>
+  </dialog>
 }

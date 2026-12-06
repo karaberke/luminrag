@@ -1,7 +1,15 @@
-import { useRef, useState, type KeyboardEvent } from 'react'
-import { useTheme } from '../theme'
+import {
+  useLayoutEffect,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react'
 import type { QueryRoutingMode } from '../types'
 import type { QuerySettings } from '../utils/query'
+import './controls.css'
 
 export type RoutingMode = QueryRoutingMode
 
@@ -10,223 +18,265 @@ interface Props {
   options: QuerySettings
   onOptionsChange: (options: QuerySettings) => void
   loading: boolean
-  onFirstKeystroke?: () => void
-  suggestions?: string[]
 }
 
-const MODES: { value: RoutingMode; label: string; title: string }[] = [
-  { value: 'auto',   label: 'Auto',   title: 'Let the system decide (heuristic + LLM router)' },
-  { value: 'dense',  label: 'Dense',  title: 'Force vector/dense retrieval' },
-  { value: 'graph',  label: 'Graph',  title: 'Force knowledge-graph retrieval' },
-  { value: 'hybrid', label: 'Hybrid', title: 'Combine dense vector and knowledge-graph retrieval' },
-]
+const ROUTING_LABELS: Record<RoutingMode, string> = {
+  auto: 'Auto',
+  dense: 'Dense',
+  graph: 'Graph',
+  hybrid: 'Hybrid',
+}
 
-export default function QueryInput({ onSubmit, options, onOptionsChange, loading, onFirstKeystroke, suggestions = [] }: Props) {
+const ANSWER_MODES = [
+  { value: 'fast', label: 'Fast' },
+  { value: 'thorough', label: 'Thorough' },
+] as const
+
+export default function QueryInput({
+  onSubmit,
+  options,
+  onOptionsChange,
+  loading,
+}: Props) {
   const [value, setValue] = useState('')
-  const [showSuggestions, setShowSuggestions] = useState(false)
   const [showOptions, setShowOptions] = useState(false)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const optionsRef = useRef<HTMLDivElement>(null)
+  const optionsTriggerRef = useRef<HTMLButtonElement>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
+  const baseId = useId()
+  const optionsPanelId = baseId + '-options'
+  const routingId = baseId + '-routing'
+  const relevancyId = baseId + '-relevancy'
+  const maxSourcesId = baseId + '-max-sources'
   const { routingMode, queryMode, maxSources } = options
-  const minRelevancy = options.minRelevancy ?? 0
-  const wasEmptyRef = useRef(true)
-  const { theme } = useTheme()
-  const isDark = theme === 'dark'
+  const relevancyPercent = Math.round((options.minRelevancy ?? 0) * 100)
+  const relevancyLabel = relevancyPercent === 0 ? 'Off' : relevancyPercent + '%'
+
+  useLayoutEffect(() => {
+    const field = textareaRef.current
+    if (!field) return
+    field.style.height = 'auto'
+    field.style.height = Math.min(field.scrollHeight, 160) + 'px'
+  }, [value])
+
+  useLayoutEffect(() => {
+    const panel = panelRef.current
+    const anchor = optionsTriggerRef.current
+    const form = anchor?.form
+    if (!showOptions || !panel || !anchor || !form) return
+    const container = anchor.closest('.reading-feed, main')
+    const viewport = window.visualViewport
+    const place = () => {
+      const bounds = container?.getBoundingClientRect()
+      const top = Math.max(bounds?.top ?? 0, viewport?.offsetTop ?? 0)
+      const bottom = Math.min(bounds?.bottom ?? window.innerHeight, (viewport?.offsetTop ?? 0) + (viewport?.height ?? window.innerHeight))
+      const button = anchor.getBoundingClientRect()
+      const composer = form.getBoundingClientRect()
+      const above = button.top - top - 12
+      const below = bottom - button.bottom - 12
+      const openAbove = above >= panel.scrollHeight + 2 || above >= below
+      panel.style.top = openAbove ? 'auto' : button.bottom - composer.top + 6 + 'px'
+      panel.style.bottom = openAbove ? composer.bottom - button.top + 6 + 'px' : 'auto'
+      panel.style.maxHeight = Math.max(0, openAbove ? above : below) + 'px'
+    }
+    place()
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(place)
+    observer?.observe(form)
+    container?.addEventListener('scroll', place)
+    window.addEventListener('resize', place)
+    viewport?.addEventListener('resize', place)
+    return () => {
+      observer?.disconnect()
+      container?.removeEventListener('scroll', place)
+      window.removeEventListener('resize', place)
+      viewport?.removeEventListener('resize', place)
+    }
+  }, [showOptions])
+
+  useEffect(() => {
+    if (!showOptions) return
+    const closeOutside = (event: Event) => {
+      if (!optionsRef.current?.contains(event.target as Node)) setShowOptions(false)
+    }
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.isComposing) return
+      event.preventDefault()
+      event.stopPropagation()
+      setShowOptions(false)
+      optionsTriggerRef.current?.focus()
+    }
+    document.addEventListener('pointerdown', closeOutside)
+    document.addEventListener('focusin', closeOutside)
+    document.addEventListener('keydown', onEscape)
+    return () => {
+      document.removeEventListener('pointerdown', closeOutside)
+      document.removeEventListener('focusin', closeOutside)
+      document.removeEventListener('keydown', onEscape)
+    }
+  }, [showOptions])
 
   const submit = () => {
     const trimmed = value.trim()
     if (!trimmed || loading) return
     onSubmit(trimmed)
     setValue('')
-    wasEmptyRef.current = true
-    setShowSuggestions(false)
+    textareaRef.current?.focus()
   }
-
-  const handleChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
-    const next = e.target.value
-    if (wasEmptyRef.current && next.length > 0) {
-      wasEmptyRef.current = false
-      onFirstKeystroke?.()
-    }
-    if (next.length === 0) wasEmptyRef.current = true
-    setValue(next)
-  }
-
-  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault()
+  const handleTextareaKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault()
       submit()
     }
   }
-
-  const modeActiveClass = (m: RoutingMode) => {
-    if (routingMode !== m) return isDark ? 'text-slate-500 hover:text-slate-300' : 'text-slate-400 hover:text-slate-600'
-    if (m === 'dense')  return 'bg-teal-600 text-white'
-    if (m === 'graph')  return 'bg-indigo-600 text-white'
-    if (m === 'hybrid') return 'bg-violet-600 text-white'
-    return isDark ? 'bg-slate-600 text-slate-100' : 'bg-slate-300 text-slate-800'
+  const handleMaxSourcesChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const { value, valueAsNumber } = event.currentTarget
+    if (value === '') onOptionsChange({ ...options, maxSources: undefined })
+    else if (Number.isFinite(valueAsNumber)) {
+      onOptionsChange({ ...options, maxSources: Math.max(1, Math.min(50, Math.floor(valueAsNumber))) })
+    }
   }
-
-  const relevancyLabel = minRelevancy === 0 ? 'No filter' : `${Math.round(minRelevancy * 100)}%`
+  const activeChips = []
+  if (routingMode !== 'auto') activeChips.push({
+    label: ROUTING_LABELS[routingMode] + ' routing',
+    remove: () => onOptionsChange({ ...options, routingMode: 'auto' }),
+  })
+  if (relevancyPercent > 0) activeChips.push({
+    label: 'Minimum relevance ' + relevancyPercent + '%',
+    remove: () => onOptionsChange({ ...options, minRelevancy: undefined }),
+  })
+  if (maxSources !== undefined) activeChips.push({
+    label: 'Max ' + maxSources + (maxSources === 1 ? ' source' : ' sources'),
+    remove: () => onOptionsChange({ ...options, maxSources: undefined }),
+  })
+  const hasActiveOptions = activeChips.length > 0
 
   return (
-    <div className="lumin-composer relative">
-      <div className="flex items-center gap-2 mb-2 text-xs"><label htmlFor="query-depth" className="text-slate-500">Answer mode</label><select id="query-depth" value={queryMode} onChange={(event) => onOptionsChange({ ...options, queryMode: event.target.value as 'fast' | 'thorough' })} className={`rounded-lg border px-2 py-1 ${isDark ? 'bg-slate-900 border-slate-700' : 'bg-white border-slate-300'}`}><option value="fast">Fast · fewer AI calls</option><option value="thorough">Thorough · full verification</option></select></div>
-      {/* Suggestions */}
-      {showSuggestions && !value && suggestions.length > 0 && (
-        <div className={`absolute bottom-full left-0 right-0 mb-2 border rounded-xl overflow-hidden shadow-xl z-10 ${
-          isDark ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-200'
-        }`}>
-          {suggestions.map((s) => (
-            <button
-              key={s}
-              onClick={() => { setValue(s); setShowSuggestions(false) }}
-              className={`w-full text-left px-4 py-2.5 text-sm transition-colors border-b last:border-0 ${
-                isDark
-                  ? 'text-slate-300 hover:bg-slate-700 hover:text-white border-slate-700/50'
-                  : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900 border-slate-100'
-              }`}
-            >
-              {s}
-            </button>
-          ))}
-        </div>
-      )}
-
-      {/* Options panel */}
-      {showOptions && (
-        <div className={`mb-2 px-3 py-2.5 rounded-xl border text-xs ${
-          isDark ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-200 shadow-sm'
-        }`}>
-          <div className="flex flex-wrap gap-x-6 gap-y-2 items-center">
-            {/* Min relevancy slider */}
-            <label className={`flex flex-col gap-1 min-w-[160px] ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
-              <span className="flex justify-between">
-                <span>Min relevancy</span>
-                <span className={`font-medium tabular-nums ${minRelevancy > 0 ? (isDark ? 'text-indigo-400' : 'text-indigo-600') : ''}`}>
-                  {relevancyLabel}
-                </span>
-              </span>
-              <input
-                type="range"
-                min={0}
-                max={1}
-                step={0.05}
-                value={minRelevancy}
-                onChange={(e) => onOptionsChange({ ...options, minRelevancy: parseFloat(e.target.value) })}
-                className="w-full accent-indigo-500 cursor-pointer"
-              />
-            </label>
-
-            {/* Max sources number input */}
-            <label className={`flex flex-col gap-1 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
-              <span>Max sources</span>
-              <input
-                type="number"
-                min={1}
-                max={50}
-                placeholder="No limit"
-                value={maxSources ?? ''}
-                onChange={(e) => {
-                  const v = e.target.value
-                  onOptionsChange({ ...options, maxSources: v === '' ? undefined : Math.max(1, parseInt(v, 10)) })
-                }}
-                className={`w-24 px-2 py-0.5 rounded-lg border text-xs outline-none ${
-                  isDark
-                    ? 'bg-slate-900 border-slate-600 text-slate-200 placeholder-slate-600 focus:border-indigo-500'
-                    : 'bg-slate-50 border-slate-300 text-slate-800 placeholder-slate-400 focus:border-indigo-400'
-                }`}
-              />
-            </label>
-          </div>
-        </div>
-      )}
-
-      <div className={`lumin-composer-box flex items-end gap-2 border rounded-xl px-3 py-2 transition-colors ${
-        isDark
-          ? 'bg-slate-800 border-slate-700 focus-within:border-indigo-500'
-          : 'bg-white border-slate-300 focus-within:border-indigo-400 shadow-sm'
-      }`}>
-        {suggestions.length > 0 && (
-          <button
-            onClick={() => setShowSuggestions((v) => !v)}
-            title="Show example questions"
-            className={`mb-1 transition-colors text-lg leading-none ${
-              isDark ? 'text-slate-500 hover:text-slate-300' : 'text-slate-400 hover:text-indigo-500'
-            }`}
-          >
-            ✦
-          </button>
-        )}
-
-        {/* Routing mode selector */}
-        <div className={`lumin-composer-modes mb-1 flex items-center rounded-lg border overflow-hidden shrink-0 self-end ${
-          isDark ? 'bg-slate-900 border-slate-700' : 'bg-slate-100 border-slate-200'
-        }`}>
-          {MODES.map((m) => (
-            <button
-              key={m.value}
-              onClick={() => onOptionsChange({ ...options, routingMode: m.value })}
-              title={m.title}
-              className={`px-2 py-1 text-xs font-medium transition-colors ${modeActiveClass(m.value)}`}
-            >
-              {m.label}
-            </button>
-          ))}
-        </div>
-
-        {/* Options toggle */}
-        <button
-          onClick={() => setShowOptions((v) => !v)}
-          title="Source filtering options"
-          className={`mb-1 w-6 h-6 flex items-center justify-center rounded-lg text-xs transition-colors shrink-0 ${
-            showOptions || minRelevancy > 0 || maxSources !== undefined
-              ? (isDark ? 'bg-indigo-700 text-white' : 'bg-indigo-100 text-indigo-600')
-              : (isDark ? 'text-slate-500 hover:text-slate-300' : 'text-slate-400 hover:text-slate-600')
-          }`}
-        >
-          ⚙
-        </button>
-
+    <form
+      className="reader-composer"
+      onSubmit={(event) => { event.preventDefault(); submit() }}
+      noValidate
+      aria-label="Ask a question"
+    >
+      <div className="reader-composer-box">
         <textarea
+          aria-label="Ask a question"
+          ref={textareaRef}
+          className="reader-textarea"
           value={value}
-          onChange={handleChange}
-          onKeyDown={onKeyDown}
-          placeholder="Ask a question about your course material…"
+          onChange={(event) => setValue(event.target.value)}
+          onKeyDown={handleTextareaKeyDown}
+          placeholder="Ask a question…"
           rows={1}
-          className={`flex-1 resize-none bg-transparent text-sm outline-none leading-relaxed py-1 ${
-            isDark ? 'text-slate-200 placeholder-slate-500' : 'text-slate-800 placeholder-slate-400'
-          }`}
-          style={{ minHeight: '36px', maxHeight: '120px' }}
-          onInput={(e) => {
-            const t = e.currentTarget
-            t.style.height = 'auto'
-            t.style.height = Math.min(t.scrollHeight, 120) + 'px'
-          }}
+          aria-keyshortcuts="Enter"
         />
 
-        <button
-          onClick={submit}
-          disabled={!value.trim() || loading}
-          className={`lumin-send-button mb-1 w-8 h-8 rounded-lg text-white flex items-center justify-center transition-colors shrink-0 ${
-            isDark
-              ? 'bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-700 disabled:text-slate-500'
-              : 'bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-200 disabled:text-slate-400'
-          }`}
-        >
-          {loading ? (
-            <svg className="animate-spin w-4 h-4" viewBox="0 0 24 24" fill="none">
-              <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-              <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z" />
-            </svg>
-          ) : (
-            <svg viewBox="0 0 24 24" fill="none" className="w-4 h-4" stroke="currentColor" strokeWidth="2.5">
-              <path d="M5 12h14M12 5l7 7-7 7" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-          )}
-        </button>
+        {hasActiveOptions && (
+          <div className="reader-chips" role="group" aria-label="Active query options">
+            {activeChips.map((chip) => (
+              <button
+                key={chip.label}
+                type="button"
+                className="reader-chip"
+                onClick={() => { chip.remove(); optionsTriggerRef.current?.focus() }}
+                aria-label={'Remove ' + chip.label.toLowerCase()}
+              >
+                <span>{chip.label}</span>
+                <svg className="reader-chip-icon" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                  <path d="M3 3l6 6M9 3L3 9" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                </svg>
+              </button>
+            ))}
+          </div>
+        )}
+
+        <div className="reader-toolbar">
+          <div className="reader-controls">
+            <div className="reader-segmented" role="group" aria-label="Answer mode">
+              {ANSWER_MODES.map(mode => (
+                <button key={mode.value} type="button" className="reader-segment-btn"
+                  aria-pressed={queryMode === mode.value}
+                  onClick={() => onOptionsChange({ ...options, queryMode: mode.value })}>
+                  {mode.label}
+                </button>
+              ))}
+            </div>
+
+            <div ref={optionsRef}>
+              <button
+                ref={optionsTriggerRef}
+                type="button"
+                className={`reader-options-trigger${hasActiveOptions ? ' reader-options-trigger--active' : ''}`}
+                aria-expanded={showOptions}
+                aria-controls={optionsPanelId}
+                onClick={() => setShowOptions(!showOptions)}
+              >
+                <svg className="reader-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M2.5 4.5h11M2.5 11.5h11" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+                  <circle cx="6" cy="4.5" r="1.5" fill="var(--surface)" stroke="currentColor" strokeWidth="1.35" />
+                  <circle cx="10.5" cy="11.5" r="1.5" fill="var(--surface)" stroke="currentColor" strokeWidth="1.35" />
+                </svg>
+                <span>Options</span>
+              </button>
+
+              {showOptions && (
+                <div
+                  id={optionsPanelId}
+                  ref={panelRef}
+                  className="reader-options-panel"
+                  role="region"
+                  aria-label="Query options"
+                >
+                  <div className="reader-options-row">
+                    <label htmlFor={routingId}>Routing</label>
+                    <select id={routingId} className="reader-select" value={routingMode}
+                      onChange={(event) => onOptionsChange({ ...options, routingMode: event.target.value as RoutingMode })}>
+                      {Object.entries(ROUTING_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                    </select>
+                  </div>
+                  <div className="reader-options-row reader-options-row--range">
+                    <div className="reader-options-range-head">
+                      <label htmlFor={relevancyId}>Min relevance</label>
+                      <span className="reader-options-value">{relevancyLabel}</span>
+                    </div>
+                    <input id={relevancyId} type="range" className="reader-range" min={0} max={100} step={5}
+                      value={relevancyPercent} aria-valuetext={relevancyLabel}
+                      onChange={(event) => onOptionsChange({ ...options, minRelevancy: event.currentTarget.valueAsNumber / 100 })} />
+                  </div>
+                  <div className="reader-options-row">
+                    <label htmlFor={maxSourcesId}>Max sources</label>
+                    <input id={maxSourcesId} type="number" className="reader-number-input" inputMode="numeric"
+                      min={1} max={50} step={1} placeholder="Any" value={maxSources ?? ''}
+                      onChange={handleMaxSourcesChange}
+                      onKeyDown={(event) => { if (event.key === 'Enter') event.preventDefault() }} />
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            className="reader-send"
+            disabled={!value.trim() || loading}
+            aria-label="Send question"
+            aria-busy={loading || undefined}
+            title="Send question"
+          >
+            {loading ? (
+              <svg className="reader-spinner" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <circle cx="8" cy="8" r="5.5" stroke="currentColor" strokeWidth="1.75" strokeOpacity="0.25" />
+                <path d="M13.5 8A5.5 5.5 0 0 0 8 2.5" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" />
+              </svg>
+            ) : (
+              <svg className="reader-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M8 12.5V3.5M4 7.5L8 3.5L12 7.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            )}
+          </button>
+        </div>
       </div>
-      <p className={`text-xs mt-1.5 text-center ${isDark ? 'text-slate-600' : 'text-slate-400'}`}>
-        Enter to send · Shift+Enter for new line
-      </p>
-    </div>
+    </form>
   )
 }

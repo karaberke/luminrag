@@ -36,7 +36,7 @@ const evidence = z.object({ id: identifier, text, source: identifier,
 const message = z.object({ id: identifier, role: z.enum(['user', 'assistant']), content: text, timestamp: z.coerce.date(),
   routing_mode: z.enum(['dense', 'graph', 'hybrid', 'none']).optional(), evidence: z.array(evidence).max(10_000).optional(),
   reflection: z.object({ verification_status: z.enum(['verified', 'skipped', 'unavailable']).optional(), needs_retrieval: z.boolean(), is_relevant: z.boolean(), is_supported: z.boolean(), is_useful: z.boolean(), reasoning: text }).optional(),
-  hops: strings.optional(),
+  hops: strings.optional(), cited_chunk_ids: z.array(identifier).max(10_000).optional(),
 })
 export const browserMetadataSchema = z.object({
   name: z.string().min(1).max(100).default('Imported knowledge base'),

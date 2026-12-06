@@ -5,9 +5,9 @@ import { apiJson } from '../../utils/api'
 import { activeWorkspaceId, workspaceGeneration } from '../../storage/db'
 
 interface HistoryEntry { forward: GraphOp[]; inverse: GraphOp[] }
-interface GraphEditorState { steps: HistoryEntry[]; busy: boolean; selectedIds: string[]; setSelection: (ids: string[]) => void }
-export const useGraphStore = create<GraphEditorState>()(temporal((set) => ({
-  steps: [], busy: false, selectedIds: [], setSelection: (selectedIds) => set({ selectedIds }),
+interface GraphEditorState { steps: HistoryEntry[]; busy: boolean }
+export const useGraphStore = create(temporal((): GraphEditorState => ({
+  steps: [], busy: false,
 }), { partialize: ({ steps }) => ({ steps }), equality: (a, b) => a.steps === b.steps, limit: 100 }))
 
 /** Undo/Redo leave `allowPositionOnly` off, so their refresh always clears the trace. */
@@ -56,6 +56,6 @@ export async function redoGraphEdit(): Promise<void> {
   finally { useGraphStore.setState({ busy: false }) }
 }
 export function resetGraphHistory(): void {
-  useGraphStore.setState({ steps: [], selectedIds: [] })
+  useGraphStore.setState({ steps: [] })
   useGraphStore.temporal.getState().clear()
 }

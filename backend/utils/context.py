@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
-from backend.schemas import Chunk, RetrievalResult
+from dataclasses import dataclass
+import re
+
+from backend.schemas import Chunk, CitationSpan, ProposedQuote, RetrievalResult
 from backend.utils.query_intent import multi_document_source_limit
+from backend.utils.text import find_quote_span
 
 DEFAULT_GENERATION_CONTEXT_CHARS = 4000
 DEFAULT_MULTI_DOCUMENT_CONTEXT_CHARS = 12000
@@ -116,12 +120,53 @@ def context_chunks(result: RetrievalResult, max_chars: int, *, question: str | N
     return _greedy_chunks(result.chunks, budget)
 
 
-def format_context(result: RetrievalResult, max_chars: int, *, question: str | None = None) -> str:
-    """Format the exact numbered passage prefixes visible within the budget."""
+@dataclass(frozen=True)
+class PassageContext:
+    """The exact numbered text the model saw and the chunks those numbers address."""
+
+    chunks: list[Chunk]
+    text: str
+    requires_sources: bool = True
+
+    def cited_chunk_ids(self, answer: str) -> list[str]:
+        numbered = {str(n): chunk.id for n, chunk in enumerate(self.chunks, 1) if chunk.text.strip()}
+        cited: dict[str, None] = {}
+        for match in re.finditer(r"\[([0-9]+)\](?!\(|\[)", answer):
+            chunk_id = numbered.get(match[1].lstrip("0"))
+            if chunk_id is not None:
+                cited[chunk_id] = None
+        return list(cited)
+
+    def verified_quotes(self, proposals: list[ProposedQuote], cited_ids: list[str]) -> list[CitationSpan]:
+        remaining = set(cited_ids)
+        spans = []
+        for proposal in proposals:
+            number = proposal.source_number
+            if not 1 <= number <= len(self.chunks):
+                continue
+            chunk = self.chunks[number - 1]
+            if chunk.id not in remaining:
+                continue
+            span = find_quote_span(chunk.text, proposal.quote)
+            if span is not None:
+                start, end = span
+                spans.append(CitationSpan(chunk_id=chunk.id, source_number=number, quote=chunk.text[start:end],
+                                          quote_start=start, quote_end=end))
+                remaining.remove(chunk.id)
+        return spans
+
+
+def prepare_context(result: RetrievalResult, max_chars: int, *, question: str | None = None) -> PassageContext:
+    if result.routing_mode == "none":
+        return PassageContext([], "(no source context required)", requires_sources=False)
     if not result.chunks:
-        return "(no context retrieved)"[:max(0, max_chars)]
+        return PassageContext([], "(no context retrieved)"[:max(0, max_chars)])
     included = context_chunks(result, max_chars, question=question)
     lines = [f"[{index}] ({chunk.modality}) {chunk.text}" for index, chunk in enumerate(included, start=1)]
     if len(included) < len(result.chunks) or any(chunk.text != original.text for chunk, original in zip(included, result.chunks)):
         lines.append(_TRUNCATION)
-    return _SEPARATOR.join(lines)[:max(0, max_chars)]
+    return PassageContext(included, _SEPARATOR.join(lines)[:max(0, max_chars)])
+
+
+def format_context(result: RetrievalResult, max_chars: int, *, question: str | None = None) -> str:
+    return prepare_context(result, max_chars, question=question).text

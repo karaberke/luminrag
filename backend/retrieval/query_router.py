@@ -160,22 +160,6 @@ Question: {question}
 Reply with ONLY one word: dense, graph, or none.\
 """
 
-_VALID_MODES: frozenset[RoutingMode] = frozenset({"dense", "graph", "none"})
-
-
-def _parse_llm_mode(response: str) -> RoutingMode:
-    """Extract mode from LLM response; fall back to 'dense' if unrecognisable."""
-    word = response.strip().lower().strip("\"'.,")
-    if word in _VALID_MODES:
-        return word  # type: ignore[return-value]
-    # Search for any valid mode word anywhere in the response
-    for mode in ("graph", "none", "dense"):  # preference order
-        if mode in response.lower():
-            return mode  # type: ignore[return-value]
-    logger.warning(f"Unrecognisable LLM routing response: {response!r} — defaulting to 'dense'")
-    return "dense"
-
-
 def _classify_llm_ollama(question: str, cfg: dict) -> RoutingMode:
     return structured(_LLM_PROMPT.format(question=question) + '\nReturn JSON with a mode field.',
                       {**cfg, "provider": "ollama"}, _RoutingDecision).mode

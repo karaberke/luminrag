@@ -94,11 +94,11 @@ class GraphBuilder:
     it is loaded on construction so the graph accumulates across runs.
     """
 
-    def __init__(self, graph_path: str | Path) -> None:
+    def __init__(self, graph_path: str | Path, *, load_existing: bool = True) -> None:
         self._path = Path(graph_path)
         self._graph: nx.MultiDiGraph = nx.MultiDiGraph()
         self._graph.graph["node_schema_version"] = NODE_SCHEMA_VERSION
-        if self._path.exists():
+        if load_existing and self._path.exists():
             self.load()
 
     # ------------------------------------------------------------------

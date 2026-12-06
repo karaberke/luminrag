@@ -1,18 +1,4 @@
-"""
-Shared LLM-calling + JSON-parsing helpers for the Stage-1 graph extractors.
-
-The four extractors (topic_extractor, subtopic_extractor, content_synthesizer,
-semantic_linker) all share the same Ollama/Anthropic provider switch and the
-same markdown-fenced-JSON parsing dance. Rather than duplicating that code,
-they import `call_llm` and `parse_json_list` from here.
-
-Each extractor's config section is expected to carry:
-    provider:             "ollama" | "anthropic"
-    ollama_model:         str
-    ollama_base_url:      str
-    anthropic_model:      str
-    max_tokens:           int   (optional, default 512)
-"""
+"""LLM extraction, JSON parsing, and embedding-based name resolution for graph builders."""
 
 from __future__ import annotations
 

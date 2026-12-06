@@ -96,9 +96,10 @@ See [Ollama's compatibility documentation](https://docs.ollama.com/api/openai-co
 and [Cloud structured-output limitation](https://docs.ollama.com/capabilities/structured-outputs).
 
 - `GET /api/health`, `GET /api/ready`: public capabilities/readiness.
-- `GET /api/workspace/status`: `{loaded,version}`.
-- `POST /api/workspace/import`: multipart `.lumin` file, or `empty=true` to initialize.
-- `GET /api/workspace/export`: portable compute bundle.
+- `POST /api/query` returns all retrieved passages in `evidence`. Its `cited_chunk_ids` lists the passages cited in the answer that were included in the model context.
+- `GET /api/workspace/status` reports `loaded` and `version`. Self-hosted servers also report `workspace_id`, which is null until a browser first backs up or imports the workspace.
+- `POST /api/workspace/import` accepts a multipart `.lumin` file or `empty=true`. A browser switching a self-hosted server to another course sends the outgoing backup’s `previous_workspace_id` and `previous_version`. A changed owner or revision returns HTTP 409.
+- `GET /api/workspace/export` returns a portable compute bundle. Self-hosted requests carrying an inactive `X-Workspace-Id` receive HTTP 409.
 - `POST /api/graph/ops`: atomic ordered operations with sparse inverses.
 - `GET /api/graph/duplicates`: same-type semantic merge suggestions.
 - `DELETE /api/data`: clears only the selected knowledge base.

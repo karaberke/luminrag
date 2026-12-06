@@ -1,22 +1,4 @@
-"""
-Stage 1 - Multimodal Ingestion: pdf_processor.py
-
-Processes a textbook or lecture-notes PDF into semantically coherent Chunks.
-Unlike slide_processor (one chunk per page), this module groups text into
-sections using heading detection and then splits oversized sections at
-paragraph boundaries.
-
-No captioning — textbook PDFs are text-dominant; per-page images add noise.
-
-Pipeline:
-  1. Extract all text lines with font-size metadata  (_extract_lines)
-  2. Detect headings and group lines into sections   (_group_into_sections)
-  3. Split oversized sections at paragraph breaks    (_split_section)
-  4. Assemble Chunk objects                          (_build_chunks)
-
-Public API:
-    chunks = process_pdf(pdf_path, config)
-"""
+"""Extract heading-based passages and embedded figures from text PDFs."""
 
 from __future__ import annotations
 
@@ -33,17 +15,13 @@ from backend.utils.ingestion_limits import (
     check_document_pages, check_image_dimensions, check_pdf_file,
 )
 from backend.utils.processes import publish_parser_assets, run_parser
-from backend.utils.chunking import _hard_split, _split_section
+from backend.utils.chunking import _split_section
 
 logger = logging.getLogger(__name__)
 
 _SUPPORTED_EXTENSIONS = {".pdf"}
 _MIN_IMAGE_DIM = 50  # px — skip hairlines and decorative rule images
 
-
-# ---------------------------------------------------------------------------
-# Step 1: Line extraction with font metadata
-# ---------------------------------------------------------------------------
 
 def _extract_lines(doc: fitz.Document) -> list[dict]:
     """
@@ -77,10 +55,6 @@ def _extract_lines(doc: fitz.Document) -> list[dict]:
 
     return lines
 
-
-# ---------------------------------------------------------------------------
-# Step 2: Section grouping by heading detection
-# ---------------------------------------------------------------------------
 
 def _group_into_sections(lines: list[dict], min_heading_size: float) -> list[dict]:
     """
@@ -126,16 +100,6 @@ def _group_into_sections(lines: list[dict], min_heading_size: float) -> list[dic
     return sections
 
 
-# ---------------------------------------------------------------------------
-# Step 3: Overflow splitting
-# ---------------------------------------------------------------------------
-
-
-
-# ---------------------------------------------------------------------------
-# Step 4 (new): Embedded image extraction per page
-# ---------------------------------------------------------------------------
-
 def _extract_page_images(
     doc: fitz.Document,
     source_id: str,
@@ -144,7 +108,7 @@ def _extract_page_images(
     """
     Extract embedded raster images from every page of *doc*.
 
-    Returns a mapping of ``{1-based page_number: [saved_png_path, ...]}``.
+    Returns a mapping of ``{1-based page_number: [saved_image_path, ...]}``.
     Images smaller than ``_MIN_IMAGE_DIM`` in either dimension are skipped
     (they are typically decorative rules or icons, not content figures).
     """
@@ -185,10 +149,6 @@ def _extract_page_images(
 
     return page_images
 
-
-# ---------------------------------------------------------------------------
-# Step 5: Chunk assembly
-# ---------------------------------------------------------------------------
 
 def _build_chunks(
     source_id: str,
@@ -236,10 +196,6 @@ def _build_chunks(
         )
     return chunks
 
-
-# ---------------------------------------------------------------------------
-# Public API
-# ---------------------------------------------------------------------------
 
 def process_pdf(pdf_path: str | Path, config: dict) -> list[Chunk]:
     """

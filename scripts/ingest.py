@@ -265,10 +265,6 @@ def _raise_for_response(resp: httpx.Response, action: str, has_token: bool) -> N
         raise CLIError(f"{action}: HTTP {resp.status_code}: {_detail(resp)}")
 
 
-def _open_for_upload(path: Path):
-    return path.open("rb")
-
-
 def submit_batch(client: httpx.Client, batch: list[PlannedFile], has_token: bool) -> str:
     """POST one batch exactly once and return the job id."""
     action = "Upload failed"
@@ -276,7 +272,7 @@ def submit_batch(client: httpx.Client, batch: list[PlannedFile], has_token: bool
         parts = [
             (
                 "files",
-                (f.filename, stack.enter_context(_open_for_upload(f.path)), MEDIA_TYPES[file_extension(f.filename)]),
+                (f.filename, stack.enter_context(f.path.open("rb")), MEDIA_TYPES[file_extension(f.filename)]),
             )
             for f in batch
         ]

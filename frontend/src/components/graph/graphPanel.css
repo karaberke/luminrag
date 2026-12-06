@@ -1,0 +1,207 @@
+.graph-panel {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  color: var(--ink);
+  background: var(--paper);
+  font-size: .8125rem;
+}
+.graph-panel button, .graph-panel summary {
+  cursor: pointer;
+  color: inherit;
+}
+.graph-panel :is(button, input, select, summary):focus-visible {
+  outline: 2px solid var(--moss);
+  outline-offset: -2px;
+}
+.graph-panel button:disabled { opacity: .45; cursor: default; }
+.graph-header, .graph-tools, .graph-footer, .graph-row {
+  display: flex;
+  align-items: center;
+  gap: .375rem;
+  min-width: 0;
+}
+.graph-header, .graph-tools, .graph-footer { padding: .375rem .625rem; }
+.graph-header h2, .graph-browser h3, .graph-name-dialog h3 {
+  margin: 0;
+  font-size: .9375rem;
+  font-weight: 600;
+  letter-spacing: -.015em;
+}
+.graph-header { min-height: 3rem; }
+.graph-tools { border-bottom: 1px solid var(--line); }
+.graph-row { flex-wrap: wrap; }
+.graph-trailing { margin-left: auto; }
+.graph-button, .graph-scopes button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 2.25rem;
+  padding: .35rem .625rem;
+  border-radius: .425rem;
+  line-height: 1.15;
+  font-weight: 500;
+}
+.graph-button:hover:not(:disabled), .graph-action:hover, .graph-options-body button:hover:not(:disabled),
+.graph-browser-results li button:hover { background: var(--moss-wash); }
+.graph-scopes {
+  display: inline-flex;
+  gap: .125rem;
+  flex-shrink: 0;
+  padding: .125rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: .625rem;
+}
+.graph-scopes button { color: var(--muted-ink); }
+.graph-scopes button[aria-pressed="true"], .graph-button[aria-pressed="true"] {
+  background: var(--moss-wash);
+  color: var(--moss);
+}
+.graph-options { position: relative; }
+.graph-options summary { list-style: none; }
+.graph-options summary::-webkit-details-marker { display: none; }
+.graph-options-body, .graph-actions, .graph-connection {
+  padding: .375rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: .65rem;
+  box-shadow: 0 .35rem 1.25rem rgb(0 0 0 / .10);
+}
+.graph-options-body {
+  position: absolute;
+  z-index: 5;
+  top: calc(100% + .35rem);
+  right: 0;
+  width: 12rem;
+}
+.graph-options-body button, .graph-options-body label, .graph-action {
+  display: block;
+  width: 100%;
+  padding: .5rem .6rem;
+  text-align: left;
+  border-radius: .4rem;
+}
+.graph-options-body input { display: block; width: 100%; margin-top: .5rem; accent-color: var(--moss); }
+.graph-panel input:not([type="range"]), .graph-panel select {
+  background: var(--paper);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: .4rem;
+  min-width: 0;
+  min-height: 2.25rem;
+  padding: .375rem .5rem;
+}
+.graph-editing, .graph-selection { padding: .25rem .625rem; border-bottom: 1px solid var(--line); }
+.graph-editing input { flex: 1 1 7rem; }
+.graph-stage { flex: 1; min-height: 0; position: relative; overflow: hidden; }
+.graph-empty, .graph-browser {
+  position: absolute;
+  inset: 0;
+  padding: .875rem;
+  background: var(--paper);
+}
+.graph-empty {
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: .75rem;
+  text-align: center;
+  color: var(--muted-ink);
+}
+.graph-actions {
+  position: absolute;
+  z-index: 4;
+  min-width: 10rem;
+  max-width: calc(100% - .5rem);
+  max-height: calc(100% - .5rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.graph-browser { z-index: 2; display: flex; flex-direction: column; gap: .5rem; }
+.graph-browser-results { flex: 1; overflow: auto; overscroll-behavior: contain; }
+.graph-browser-results li { border-bottom: 1px solid var(--line); }
+.graph-browser-results li button {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: .65rem;
+  width: 100%;
+  padding: .65rem .4rem;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.graph-browser-results small, .graph-footer span { color: var(--muted-ink); }
+.graph-duplicate { border-bottom: 1px solid var(--line); padding: .65rem .25rem; }
+.graph-duplicate p, .graph-connection strong { overflow-wrap: anywhere; }
+.graph-connection {
+  position: absolute;
+  bottom: .4rem;
+  left: .4rem;
+  right: .4rem;
+  z-index: 3;
+  max-height: calc(100% - .8rem);
+  overflow: auto;
+  display: grid;
+  gap: .5rem;
+  padding: .75rem;
+}
+.graph-connection select { display: block; width: 100%; }
+.graph-footer { border-top: 1px solid var(--line); justify-content: space-between; }
+.graph-footer span { font-size: .75rem; font-variant-numeric: tabular-nums; }
+.graph-alert { padding: .375rem .75rem; overflow-wrap: anywhere; }
+.graph-name-dialog {
+  margin: auto;
+  padding: 1rem;
+  width: min(24rem, calc(100% - 2rem));
+  color: var(--ink);
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: .625rem;
+}
+.graph-name-dialog form { display: grid; gap: .75rem; }
+.graph-name-dialog::backdrop { background: rgb(0 0 0 / .35); }
+@media (max-width: 899px) {
+  .graph-panel .graph-widen { display: none; }
+  .graph-header, .graph-tools, .graph-footer { padding-inline: max(.625rem, env(safe-area-inset-left)) max(.625rem, env(safe-area-inset-right)); }
+  .graph-footer { padding-bottom: max(.375rem, env(safe-area-inset-bottom)); }
+  .graph-button, .graph-scopes button, .graph-action, .graph-options-body button, .graph-browser li button { min-height: 2.75rem; }
+  .graph-panel input:not([type="range"]), .graph-panel select { font-size: 1rem; }
+}
+
+@media (max-height: 600px) {
+  .graph-inspector:has(.graph-browser, .graph-actions, .graph-connection) .graph-node-inspector { display: none; }
+}
+
+.graph-node-detail {
+  background: var(--paper);
+  color: var(--ink);
+  border-top: 1px solid var(--line);
+  padding: 1rem;
+  font-size: .875rem;
+  overflow-wrap: anywhere;
+}
+.graph-node-detail--full {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  overflow: auto;
+  padding: clamp(1rem, 4vw, 2.5rem);
+}
+.graph-detail-heading, .graph-detail-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .375rem;
+}
+.graph-detail-heading { justify-content: space-between; margin-bottom: .75rem; }
+.graph-detail-buttons button { min-height: 2rem; min-width: 2rem; font-size: .8125rem; }
+@media (max-width: 899px) {
+  .graph-node-detail button { min-height: 2.75rem; }
+  .graph-detail-buttons button { min-width: 2.75rem; }
+  .graph-node-detail input, .graph-node-detail textarea { font-size: 1rem; }
+}

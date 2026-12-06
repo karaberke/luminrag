@@ -77,7 +77,7 @@ self_rag:
   ollama_base_url: http://localhost:11434
   anthropic_model: claude-haiku-5-5
   max_tokens: 256
-  max_context_chars: 4000      # chars of retrieved context fed to the reflector (must match generator)
+  max_context_chars: 4000      # retrieval reflection budget (answer reflection uses the generator budget)
 
 entity_extractor:
   # Optional NER helper used by the Stage-1 extractors. Not required —
@@ -157,13 +157,6 @@ semantic_linker:
   batch_size: 10                     # pairs per LLM call
   min_confidence: 0.3                # drop edges below this confidence
 
-# ----------------------------------------------------------------------
-# Illustration worker — deterministic asset resolver for content nodes
-#   equations  → rendered to PNG via matplotlib.mathtext (no TeX install needed)
-#   diagram/image → sourced from images extracted during ingestion
-#   code / no match → illustration_path left null
-# ----------------------------------------------------------------------
-
+# Copy source images for diagram and image hints. The browser renders equations.
 illustration_worker:
   enabled: true
-  # Equation hints stay as LaTeX; no server-side PNG rendering is needed.

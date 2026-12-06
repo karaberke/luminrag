@@ -13,9 +13,7 @@ Routing by illustration kind
   code /
   fallback   → illustration_path left null; no generation attempted
 
-Invoked in two places (unchanged from prior version):
-  - backend/main.py lifespan — scan for pending nodes on startup
-  - backend/main.py /api/ingest — enqueue freshly synthesised content nodes
+The scheduler scans for pending illustrations at startup and after a new graph is published.
 """
 
 from __future__ import annotations
@@ -25,7 +23,7 @@ import logging
 import shutil
 import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from backend.utils.state import MUTATION_LOCK
 
@@ -155,6 +153,10 @@ def _copy_if_missing(src: Path, dst: Path) -> None:
 # Background queue + consumer
 # ---------------------------------------------------------------------------
 
+class _ScanPending(NamedTuple):
+    generation: int
+
+
 class IllustrationScheduler:
     """
     Owns a single asyncio.Queue of (generation, node_key, hint, kind) tuples
@@ -184,7 +186,7 @@ class IllustrationScheduler:
         self._output_dir = output_dir
         self._config = config
         self._url_prefix = static_url_prefix.rstrip("/")
-        self._queue: asyncio.Queue[tuple[int, str, str, str] | None] = asyncio.Queue()
+        self._queue: asyncio.Queue[tuple[int, str, str, str] | _ScanPending | None] = asyncio.Queue()
         self._seen: set[str] = set()
         # Nodes that already failed this process — blacklisted until reset/restart
         # so a single bad hint cannot re-queue endlessly via scan_and_enqueue_pending.
@@ -214,6 +216,7 @@ class IllustrationScheduler:
         """
         with MUTATION_LOCK:
             self._generation += 1
+            generation = self._generation
             self._suspended = False
             self._builder = builder
             if doc_store is not None:
@@ -231,9 +234,14 @@ class IllustrationScheduler:
         except RuntimeError:
             running = None
         if running is loop:
-            self._drain_queue()
+            self._refresh_queue(generation)
         else:
-            loop.call_soon_threadsafe(self._drain_queue)
+            loop.call_soon_threadsafe(self._refresh_queue, generation)
+
+    def _refresh_queue(self, generation: int) -> None:
+        if generation == self._generation and not self._stop.is_set():
+            self._drain_queue()
+            self._queue.put_nowait(_ScanPending(generation))
 
     def suspend(self) -> None:
         """Fence background writes while storage's committed state is uncertain.
@@ -299,7 +307,7 @@ class IllustrationScheduler:
         pending = 0
         generation, items = await asyncio.to_thread(self._pending_snapshot)
         for key, hint, kind in items:
-            if generation != self._generation:
+            if self._stop.is_set() or generation != self._generation:
                 break
             await self.enqueue(key, hint, kind, generation=generation)
             pending += 1
@@ -358,8 +366,12 @@ class IllustrationScheduler:
             if item is None or self._stop.is_set():
                 self._queue.task_done()
                 break
-            generation, node_key, hint, kind = item
             try:
+                if isinstance(item, _ScanPending):
+                    if item.generation == self._generation:
+                        await self.scan_and_enqueue_pending()
+                    continue
+                generation, node_key, hint, kind = item
                 if not await asyncio.to_thread(self._needs_illustration, generation, node_key):
                     continue
                 builder = self._builder
@@ -377,7 +389,10 @@ class IllustrationScheduler:
                     continue
                 await asyncio.to_thread(self._commit, generation, builder, node_key, out)
             except Exception as exc:  # noqa: BLE001
-                logger.exception(f"Illustration worker error on {node_key}: {exc}")
-                await asyncio.to_thread(self._mark_failed, generation, node_key)
+                if isinstance(item, _ScanPending):
+                    logger.exception("Failed to scan the new graph for pending illustrations")
+                else:
+                    logger.exception(f"Illustration worker error on {node_key}: {exc}")
+                    await asyncio.to_thread(self._mark_failed, generation, node_key)
             finally:
                 self._queue.task_done()

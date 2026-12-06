@@ -11,7 +11,6 @@ from typing import Callable, TypeVar
 
 MAX_ACTIVE_JOBS = 8
 MAX_COMPLETED_JOBS = 128
-MAX_RETAINED_ITEMS = 128
 TERMINAL_STATUSES = frozenset({"done", "failed", "cancelled"})
 REGISTRY_LOCK = threading.RLock()
 T = TypeVar("T")
@@ -142,16 +141,6 @@ class JobCapacityError(RuntimeError):
 def _validate_limit(limit: int) -> None:
     if limit < 0:
         raise ValueError("Registry limits must not be negative.")
-
-
-def retain_recent(values: MutableMapping[str, T], *, max_items: int = MAX_RETAINED_ITEMS) -> list[str]:
-    """Keep the newest inserted completed values, returning evicted IDs."""
-    _validate_limit(max_items)
-    with REGISTRY_LOCK:
-        removed = list(values)[:max(0, len(values) - max_items)]
-        for key in removed:
-            values.pop(key, None)
-        return removed
 
 
 def prune_terminal_jobs(

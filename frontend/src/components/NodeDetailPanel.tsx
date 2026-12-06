@@ -2,7 +2,7 @@ import { useState } from 'react'
 import type { GraphNode, GraphEdge, EvidenceChunk } from '../types'
 import { useTheme } from '../theme'
 import RichText from './LazyRichText'
-import { evidenceWithContext, openSourceEvidence, sourceDisplayName, sourceLocation, sourceUrl } from '../utils/source'
+import { evidenceWithContext, openSourceEvidence, sourceDisplayName, sourceLocation } from '../utils/source'
 import { errorMessage, resolveAssetUrl } from '../utils/api'
 
 /**
@@ -25,39 +25,14 @@ interface Props {
 
 const CONTENT_TYPES = ['definition', 'theorem', 'technique', 'example', 'question', 'figure', 'other']
 
-/** Group evidence chunks by source_id so a paper with 5 cited pages shows up once. */
-function groupEvidenceBySource(evidence: EvidenceChunk[]): Array<{
-  source: string
-  modality: string
-  chunks: EvidenceChunk[]
-}> {
-  const map = new Map<string, { source: string; modality: string; chunks: EvidenceChunk[] }>()
+function groupEvidenceBySource(evidence: EvidenceChunk[]) {
+  const groups = new Map<string, EvidenceChunk[]>()
   for (const chunk of evidence) {
-    const key = chunk.source
-    const entry = map.get(key) ?? { source: key, modality: chunk.modality, chunks: [] }
-    entry.chunks.push(chunk)
-    map.set(key, entry)
+    const chunks = groups.get(chunk.source)
+    if (chunks) chunks.push(chunk)
+    else groups.set(chunk.source, [chunk])
   }
-  return Array.from(map.values())
-}
-
-function typeChip(nodeType: string, isDark: boolean): string {
-  if (isDark) {
-    switch (nodeType) {
-      case 'topic':    return 'bg-indigo-950 text-indigo-300 border-indigo-800'
-      case 'subtopic': return 'bg-purple-950 text-purple-300 border-purple-800'
-      case 'content':  return 'bg-teal-950 text-teal-300 border-teal-800'
-      case 'note': return 'bg-amber-950 text-amber-300 border-amber-800'
-      default:         return 'bg-slate-800 text-slate-400 border-slate-700'
-    }
-  }
-  switch (nodeType) {
-    case 'topic':    return 'bg-indigo-50 text-indigo-700 border-indigo-200'
-    case 'subtopic': return 'bg-purple-50 text-purple-700 border-purple-200'
-    case 'content':  return 'bg-teal-50 text-teal-700 border-teal-200'
-    case 'note': return 'bg-amber-50 text-amber-700 border-amber-200'
-    default:         return 'bg-slate-50 text-slate-600 border-slate-200'
-  }
+  return Array.from(groups)
 }
 
 interface Draft {
@@ -102,7 +77,8 @@ export default function NodeDetailPanel({
   const [excerptOpen, setExcerptOpen] = useState(false)
   const [illustrationOpen, setIllustrationOpen] = useState(true)
   const [isFullscreen, setIsFullscreen] = useState(false)
-  const [isEditing, setIsEditing] = useState(false)
+  const [editing, setIsEditing] = useState(false)
+  const isEditing = editMode && editing
   const [draft, setDraft] = useState<Draft>(() => nodeToDraft(node))
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
@@ -159,37 +135,32 @@ export default function NodeDetailPanel({
     }
   }
 
-  // Shared input/textarea styles
   const inputCls = `w-full px-2 py-1 rounded-lg border text-xs outline-none transition-colors ${
     isDark
       ? 'bg-slate-800 border-slate-600 text-slate-200 placeholder-slate-500 focus:border-indigo-500'
       : 'bg-white border-slate-300 text-slate-800 placeholder-slate-400 focus:border-indigo-400'
   }`
 
-  const panelBase = `text-sm overflow-y-auto ${isDark ? 'bg-slate-900' : 'bg-white'}`
-  const panelClass = isFullscreen
-    ? `fixed inset-0 z-50 p-6 ${panelBase}`
-    : `border-t p-4 max-h-[50vh] ${panelBase} ${isDark ? 'border-slate-700' : 'border-slate-200'}`
+  const panelClass = isFullscreen ? 'graph-node-detail--full' : ''
 
   return (
-    <div className={panelClass}>
-      {confirmDelete && <div role="alertdialog" aria-label="Delete node" className="rounded-lg border border-red-500/30 p-3 mb-3 text-xs"><p>Delete “{node.name}” and its connections?</p><div className="flex gap-3 mt-2"><button onClick={handleDeleteNode} className="text-red-500">Delete node</button><button onClick={() => setConfirmDelete(false)}>Cancel</button></div></div>}
-      {/* Header */}
-      <div className="flex items-start justify-between mb-3">
+    <section aria-label={`Details for ${node.name}`} className={`graph-node-detail ${panelClass}`}>
+      {editMode && confirmDelete && <div role="alertdialog" aria-label="Delete node" className="rounded-lg border border-red-500/30 p-3 mb-3 text-xs"><p>Delete “{node.name}” and its connections?</p><div className="flex gap-3 mt-2"><button onClick={handleDeleteNode} className="text-red-500">Delete node</button><button onClick={() => setConfirmDelete(false)}>Cancel</button></div></div>}
+      <div className="graph-detail-heading">
         <div className="flex-1 min-w-0">
           {isEditing ? (
             <input
               value={draft.name}
               onChange={(e) => setDraft((d) => ({ ...d, name: e.target.value }))}
               className={`${inputCls} font-semibold text-sm mb-1`}
-              placeholder="Node name"
+              aria-label="Node name" placeholder="Node name"
             />
           ) : (
             <div className="flex items-center gap-2 flex-wrap">
-              <h3 className={`font-semibold text-base ${isDark ? 'text-white' : 'text-slate-900'}`}>
+              <h3 className="font-semibold text-base">
                 {node.name}
               </h3>
-              <span className={`text-[10px] uppercase tracking-wider font-medium px-1.5 py-0.5 rounded border ${typeChip(node.node_type, isDark)}`}>
+              <span className="text-xs text-[var(--muted-ink)]">
                 {node.node_type}
               </span>
               {node.scope && (
@@ -205,7 +176,7 @@ export default function NodeDetailPanel({
             </div>
           )}
         </div>
-        <div className="flex items-center gap-1.5 shrink-0 ml-2">
+        <div className="graph-detail-buttons">
           {editMode && !isEditing && (
             <>
               <button
@@ -215,7 +186,7 @@ export default function NodeDetailPanel({
                     ? 'text-indigo-400 hover:text-indigo-300 border-indigo-800 hover:border-indigo-600'
                     : 'text-indigo-600 hover:text-indigo-700 border-indigo-300 hover:border-indigo-400'
                 }`}
-                title="Edit this node"
+                aria-label="Edit node details"
               >
                 Edit
               </button>
@@ -226,7 +197,7 @@ export default function NodeDetailPanel({
                     ? 'text-red-400 hover:text-red-300 border-red-900 hover:border-red-700'
                     : 'text-red-600 hover:text-red-700 border-red-300 hover:border-red-400'
                 }`}
-                title="Delete this node and all its edges"
+                aria-label="Delete this node and its connections"
               >
                 Delete
               </button>
@@ -263,12 +234,13 @@ export default function NodeDetailPanel({
               <button
                 onClick={() => setIsFullscreen((v) => !v)}
                 className={`text-sm leading-none transition-colors ${isDark ? 'text-slate-500 hover:text-slate-300' : 'text-slate-400 hover:text-slate-600'}`}
-                title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+                aria-label={isFullscreen ? 'Exit full-screen details' : 'Expand node details'}
               >
-                {isFullscreen ? '⊡' : '⊞'}
+                {isFullscreen ? 'Shrink' : 'Expand'}
               </button>
               <button
                 onClick={onClose}
+                aria-label="Close node details"
                 className={`text-lg leading-none transition-colors ml-1 ${isDark ? 'text-slate-500 hover:text-slate-300' : 'text-slate-400 hover:text-slate-600'}`}
               >
                 ×
@@ -286,7 +258,6 @@ export default function NodeDetailPanel({
         </p>
       )}
 
-      {/* Scope selector — topic nodes, edit mode only */}
       {isEditing && node.node_type === 'topic' && (
         <div className="flex items-center gap-3 mb-2 text-xs">
           <span className={isDark ? 'text-slate-400' : 'text-slate-500'}>Scope</span>
@@ -306,7 +277,6 @@ export default function NodeDetailPanel({
         </div>
       )}
 
-      {/* Content type selector — content nodes, edit mode only */}
       {isEditing && node.node_type === 'content' && (
         <div className="mb-2">
           <label className={`text-[10px] uppercase tracking-wider font-medium block mb-1 ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
@@ -324,7 +294,6 @@ export default function NodeDetailPanel({
         </div>
       )}
 
-      {/* Summary */}
       {isEditing ? (
         <div className="mb-3">
           <label className={`text-[10px] uppercase tracking-wider font-medium block mb-1 ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
@@ -345,7 +314,6 @@ export default function NodeDetailPanel({
         />
       ) : null}
 
-      {/* Key terms — pill chips (read-only) or comma input (edit) */}
       {node.node_type === 'note' && (isEditing ? <div className="mb-4 space-y-2"><label className="block text-xs text-slate-500">Note · Markdown, LaTeX and [[wikilinks]]</label><textarea aria-label="Note body" value={draft.body} onChange={(event) => setDraft((previous) => ({ ...previous, body: event.target.value }))} className={`${inputCls} min-h-36 resize-y font-mono`} /><p className="text-[10px] uppercase text-slate-500">Live preview</p><RichText text={draft.body} className="text-xs rounded-lg border border-slate-500/20 p-3" /></div> : <RichText text={node.body ?? ''} className="text-xs leading-relaxed mb-4" />)}
       {isEditing && node.node_type === 'content' && <div className="mb-3"><p className="text-[10px] uppercase text-slate-500 mb-1">Live preview</p><RichText text={draft.summary} className="text-xs border border-slate-500/20 rounded-lg p-2" /></div>}
       {isEditing && node.node_type === 'content' ? (
@@ -377,7 +345,6 @@ export default function NodeDetailPanel({
         </div>
       ) : null}
 
-      {/* Source Text — collapsible (read-only) or textarea (edit) */}
       {isEditing && node.node_type === 'content' ? (
         <div className="mb-4">
           <label className={`text-[10px] uppercase tracking-wider font-medium block mb-1 ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
@@ -415,7 +382,6 @@ export default function NodeDetailPanel({
         </div>
       ) : null}
 
-      {/* Source IDs — removable list in edit mode */}
       {isEditing && draft.source_ids.length > 0 && (
         <div className="mb-4">
           <p className={`text-[10px] uppercase tracking-wider font-medium mb-1 ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
@@ -440,7 +406,6 @@ export default function NodeDetailPanel({
         </div>
       )}
 
-      {/* Illustration — collapsible; image if resolved, KaTeX for equations, pending badge for others */}
       {(illustrationSrc || node.illustration) && (
         <div className="mb-4">
           <button
@@ -476,7 +441,6 @@ export default function NodeDetailPanel({
         </div>
       )}
 
-      {/* Connections retain hierarchy without implying a semantic direction. */}
       {connections.length > 0 && (
         <div className="space-y-1 mb-3">
           <p className={`text-[10px] uppercase tracking-wider font-medium ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
@@ -493,7 +457,7 @@ export default function NodeDetailPanel({
               {editMode && (
                 <button
                   onClick={() => onDeleteEdge?.(e.source, e.relation, e.target)}
-                  className="ml-auto opacity-0 group-hover:opacity-100 text-red-500 hover:text-red-300 transition-opacity text-xs leading-none px-1 shrink-0"
+                  className="ml-auto text-red-500 hover:text-red-300 transition-opacity text-xs leading-none px-1 shrink-0"
                   title="Delete this connection"
                 >
                   ×
@@ -504,7 +468,6 @@ export default function NodeDetailPanel({
         </div>
       )}
 
-      {/* Sources — one card per unique source file, with deep-link buttons */}
       <div>
         <p className={`text-xs mb-1.5 font-semibold uppercase tracking-wider ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
           Sources
@@ -516,30 +479,31 @@ export default function NodeDetailPanel({
             No sources linked to this node.
           </p>
         ) : (
-          groupEvidenceBySource(evidence).map((group) => (
+          groupEvidenceBySource(evidence).map(([source, chunks]) => (
             <SourceCard
-              key={group.source}
-              group={group}
+              key={source}
+              chunks={chunks}
               isDark={isDark}
             />
           ))
         )}
       </div>
-    </div>
+    </section>
   )
 }
 
 
 function SourceCard({
-  group,
+  chunks,
   isDark,
 }: {
-  group: { source: string; modality: string; chunks: EvidenceChunk[] }
+  chunks: EvidenceChunk[]
   isDark: boolean
 }) {
-  const first = evidenceWithContext(group.chunks[0])
+  const first = evidenceWithContext(chunks[0])
   const [expandedChunkId, setExpandedChunkId] = useState<string | null>(null)
-  const primaryUrl = sourceUrl(group.source, group.modality, first.page, first.timestamp)
+  const [showAll, setShowAll] = useState(false)
+  const sourceName = sourceDisplayName(first)
 
   return (
     <div
@@ -550,59 +514,33 @@ function SourceCard({
       <div className="flex items-start justify-between gap-2 mb-1.5">
         <div className="min-w-0">
           <p className={`font-medium truncate ${isDark ? 'text-slate-200' : 'text-slate-800'}`}>
-            {sourceDisplayName(first)}
+            {sourceName}
           </p>
           <p className={`text-[10px] uppercase tracking-wider ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
-            {group.modality} · {group.chunks.length} chunk{group.chunks.length > 1 ? 's' : ''}
+            {first.modality} · {chunks.length} chunk{chunks.length > 1 ? 's' : ''}
           </p>
         </div>
-        {group.modality !== 'note' && <a
-          href={primaryUrl}
-          target="_blank"
-          rel="noreferrer"
-          className={`text-[10px] px-2 py-0.5 rounded border shrink-0 transition-colors ${
-            isDark
-              ? 'text-indigo-300 border-indigo-700 hover:bg-indigo-900/40'
-              : 'text-indigo-700 border-indigo-300 hover:bg-indigo-50'
-          }`}
-          title={`Open original ${sourceDisplayName(first)}`}
-        >
-          Open ↗
-        </a>}
       </div>
       <ul className="space-y-1">
-        {group.chunks.slice(0, 4).map((chunk) => {
+        {(showAll ? chunks : chunks.slice(0, 4)).map((chunk) => {
           const full = evidenceWithContext(chunk)
-          const deepUrl = sourceUrl(full.source, full.modality, full.page, full.timestamp)
           const locator = sourceLocation(full)
           const expanded = expandedChunkId === chunk.id
           return (
             <li key={chunk.id} className={`${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
               <div className="flex items-baseline gap-1.5">
-                {locator && (
-                  <a
-                    href={deepUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className={`text-[10px] font-mono shrink-0 ${
-                      isDark ? 'text-indigo-400 hover:text-indigo-300' : 'text-indigo-600 hover:text-indigo-800'
-                    }`}
-                    title="Open at this location"
-                  >
-                    {locator}
-                  </a>
-                )}
+                {locator && <span className="text-xs shrink-0">{locator}</span>}
                 {!expanded && <span className="line-clamp-2 text-[11px] leading-snug">{full.text}</span>}
               </div>
               {expanded && <RichText text={full.text} className="text-xs leading-relaxed whitespace-pre-wrap mt-2" />}
               <button aria-expanded={expanded} className="mt-1 text-[11px] underline underline-offset-2" onClick={() => setExpandedChunkId(expanded ? null : chunk.id)}>{expanded ? 'Collapse passage' : 'Show full passage'}</button>
-              <button className="mt-1 ml-3 text-[11px] underline underline-offset-2" onClick={() => openSourceEvidence(chunk)}>View in source</button>
+              <button className="mt-1 ml-3 text-[11px] underline underline-offset-2" onClick={(event) => { event.currentTarget.focus({ preventScroll: true }); openSourceEvidence(chunk) }}>View in source</button>
             </li>
           )
         })}
-        {group.chunks.length > 4 && (
+        {chunks.length > 4 && (
           <li className={`text-[10px] italic ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
-            + {group.chunks.length - 4} more chunk{group.chunks.length - 4 > 1 ? 's' : ''}
+            <button aria-expanded={showAll} onClick={() => setShowAll(!showAll)}>{showAll ? 'Show fewer passages' : `Show ${chunks.length - 4} more passages`}</button>
           </li>
         )}
       </ul>
