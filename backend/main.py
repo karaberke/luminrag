@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import uuid
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from functools import partial
+from functools import cached_property, partial
 from pathlib import Path
 from typing import Annotated, Any, Callable, Literal
 
@@ -36,6 +36,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from backend.db.document_store import DocumentStore
+from backend.ingestion.source_replacement import SourceReplacement
+from backend.ingestion.resumable import UploadBatch, UploadManifest, UploadSessions
+from backend.ingestion.upload_routes import upload_router
 from backend.llm import configured_model, ollama_base_url
 from backend.model_catalog import MODEL_CATALOG_PATH, list_models
 from backend.publication import RevisionUnavailable, WorkspacePublisher
@@ -57,12 +60,15 @@ from backend.utils.state import (
     reconcile_graph_sources,
     run_locked,
 )
+from backend.utils.query_intent import multi_document_source_limit
 from backend.utils.uploads import (
     AUDIO_EXT,
     DERIVED_ASSET_DIRS,
     IMAGE_EXT,
     PDF_EXT,
     VIDEO_EXT,
+    MAX_BATCH_FILES,
+    RESUMABLE_CHUNK_BYTES,
     IssuedUploadRegistry,
     StagedFile,
     UploadBodyLimitMiddleware,
@@ -72,6 +78,7 @@ from backend.utils.uploads import (
     download_issued_object,
     find_legacy_raw_source,
     is_safe_source_id,
+    max_upload_batch_bytes,
     max_upload_bytes,
     media_type_for,
     new_job_staging_dir,
@@ -88,7 +95,7 @@ from backend.utils.uploads import (
 from backend.utils.recovery import PublicationOutcome, RecoveryError, RecoveryManager
 from backend.utils.resources import ModelResourcesBusy, background_model_resources, nonblocking_model_resources
 from backend.utils.inference import MAX_QUERY_CHARACTERS, inference_limited
-from backend.utils.assets import LegacyReplacement, plan_retired_assets, record_derived_asset_dirs
+from backend.utils.assets import record_derived_asset_dirs
 from backend.utils.provenance import evidence_metadata
 from backend.utils.jobs import (
     JobCapacityError,
@@ -101,7 +108,8 @@ from backend.utils.jobs import (
 from backend.retrieval.embedder import Embedder
 from backend.retrieval.vector_retriever import VectorIndex
 from backend.retrieval.graph_retriever import reserve_node_embeddings, warm_up as warm_graph_retriever
-from backend.graph.graph_builder import GraphBuilder
+from backend.graph.evidence import node_evidence_refs
+from backend.graph.graph_builder import ApplyResult, GraphBuilder
 from backend.graph.graph_export import export_graph
 from backend.graph.exploration import (
     MAX_PAGE_SIZE, ExplorePage, ExploreRequest, MissingGraphNode, TopicMap, explore, has_visible_nodes, topic_map,
@@ -118,7 +126,7 @@ from backend.graph.schema import (
     make_key,
     normalise_relation_label,
 )
-from backend.self_rag.multi_hop_reasoner import reason
+from backend.self_rag.multi_hop_reasoner import reason_with_retrieval
 from backend.generation.generator import generate
 from backend.schemas import Chunk, CitationSpan, GenerationResult, RetrievalResult
 from backend.workspace import (
@@ -161,6 +169,7 @@ def _load_config() -> dict:
 # ---------------------------------------------------------------------------
 
 class _AppState:
+    uploads = UploadSessions()
     config: dict = {}
     store: DocumentStore | None = None
     embedder: Embedder | None = None
@@ -233,6 +242,12 @@ def _warm_ollama(config: dict) -> None:
             logger.warning(f"Ollama warmup failed for '{model}': {exc}")
 
 
+async def _expire_local_uploads() -> None:
+    while True:
+        await asyncio.sleep(60)
+        await asyncio.to_thread(run_locked, state.uploads.expire)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Initialize all singletons on startup; clean up on shutdown."""
@@ -264,12 +279,19 @@ async def lifespan(app: FastAPI):
     db_path = state.config.get("document_store", {}).get("path", "backend/data/processed/chunks.db")
     state.store = DocumentStore(db_path)
     scheduler = None
+    upload_expiry = None
     try:
         # Resolve incomplete publications before loading any derived state or
         # removing staging files that a recovery operation might still require.
         await asyncio.to_thread(run_locked, _recover_storage, _recovery_manager())
         logger.info(f"DocumentStore: {db_path} ({state.store.count()} chunks)")
         state.storage_error = None
+
+        staging = _workspace_dir("staging")
+        if staging.is_dir():
+            for leftover in staging.iterdir():
+                remove_staging(leftover, staging)
+        state.uploads = UploadSessions()
 
         # Embedder (shared across retrieval modules)
         model_name = state.config.get("vector_retriever", {}).get("model", "BAAI/bge-small-en-v1.5")
@@ -316,11 +338,7 @@ async def lifespan(app: FastAPI):
         # Ollama warmup — load the model into memory before the first real query
         _warm_ollama(state.config)
 
-        # Staging dirs only hold uploads of jobs from a previous process — drop them.
-        if _workspace_dir("staging").is_dir():
-            for leftover in _workspace_dir("staging").iterdir():
-                remove_staging(leftover, _workspace_dir("staging"))
-
+        upload_expiry = asyncio.create_task(_expire_local_uploads())
         scheduler = _start_illustration_scheduler()
         # Re-queue any content nodes that have a hint but no generated image yet
         # (covers crashes or restarts mid-generation).
@@ -336,10 +354,14 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         state.startup_complete = False
+        if upload_expiry is not None:
+            upload_expiry.cancel()
+            await asyncio.gather(upload_expiry, return_exceptions=True)
         try:
             if scheduler is not None:
                 await scheduler.stop()
         finally:
+            await asyncio.to_thread(run_locked, state.uploads.reset)
             state.store.close()
         logger.info("LuminRAG shut down.")
 
@@ -455,7 +477,9 @@ class _WorkspaceMiddleware:
                     scope.setdefault("state", {})["hosted_workspace_authorized"] = True
             # Keys are read only for operations that call a provider. Browser
             # backup, graph editing and cache hydration need no LLM credentials.
-            calls_llm = path in {"/api/query", "/api/ingest"}
+            calls_llm = path in {"/api/query", "/api/ingest"} or (
+                scope["method"] == "POST" and path.startswith("/api/ingest/uploads/") and path.endswith("/complete")
+            )
             if calls_llm:
                 credentials = get_credentials(req)
                 config_token = request_config.set(apply_credentials(state.config, credentials))
@@ -489,6 +513,8 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Upload-Offset", "Upload-Length", "Upload-Generation", "Tus-Resumable", "Tus-Version",
+                    "Retry-After", "X-Workspace-Version"],
 )
 
 # Serve generated illustration images as static files. The directory is
@@ -604,7 +630,7 @@ class IngestJobStatusResponse(BaseModel):
 
 
 @dataclasses.dataclass
-class _IngestJob:
+class IngestJob:
     job_id: str
     status: Literal["queued", "running", "done", "failed", "cancelled"] = "queued"
     progress_stage: str = "Queued"
@@ -614,7 +640,7 @@ class _IngestJob:
 
 
 _TERMINAL_JOB_STATUSES = {"done", "failed", "cancelled"}
-_jobs: dict[str, _IngestJob] = WorkspaceMapping("ingest_jobs")
+_jobs: dict[str, IngestJob] = WorkspaceMapping("ingest_jobs")
 
 # Ingest jobs queue here (one waiting thread at most) before taking the
 # process-wide mutation lock inside a single worker thread.
@@ -1090,29 +1116,6 @@ def _parse_staged_file(staged: StagedFile, config: dict | None = None) -> list[C
     return chunks
 
 
-def _legacy_sources_replaced(staged: list[StagedFile], chunks: list[Chunk], stored: list[Chunk]) -> set[str]:
-    """Migrate identifiable flat legacy sources without deleting another modality."""
-    incoming = {chunk.source_id: chunk.modality for chunk in chunks}
-    replaced: set[str] = set()
-    modalities_by_source: dict[str, set[str]] = {}
-    for previous in stored:
-        modalities_by_source.setdefault(previous.source_id, set()).add(previous.modality)
-    for item in staged:
-        if item.source_id not in incoming:
-            continue
-        legacy = Path(item.original_filename).stem
-        if legacy == item.source_id:
-            continue
-        original = resolve_raw_source(_workspace_dir("raw"), item.original_filename)
-        if original is None or original.parent != _workspace_dir("raw").resolve():
-            continue
-        previous = modalities_by_source.get(legacy, set())
-        compatible = {"pdf", "slide"} if incoming[item.source_id] in {"pdf", "slide"} else {incoming[item.source_id]}
-        if previous and previous <= compatible:
-            replaced.add(legacy)
-    return replaced
-
-
 @dataclasses.dataclass(frozen=True)
 class _IngestSnapshot:
     stored: list[Chunk]
@@ -1125,43 +1128,8 @@ class _IngestSnapshot:
     revision: int
 
 
-def _snapshot_ingest(job: _IngestJob, epoch: int, job_dir: Path) -> _IngestSnapshot | None:
-    _require_available_storage()
-    if job.status == "cancelled":
-        return None
-    if current_epoch() != epoch:
-        job.status = "cancelled"
-        job.progress_stage = "Cancelled"
-        job.error = "Data was cleared before this job started."
-        return None
-    job.status = "running"
-    candidate_dir = job_dir / "candidate"
-    candidate_dir.mkdir(parents=True, exist_ok=True)
-    return _IngestSnapshot(
-        stored=state.store.get_all_chunks(), vector_index=state.vector_index,
-        embedder=state.embedder, config=state.config,
-        builder=_require_graph_builder().clone(candidate_dir / "graph.json"),
-        index_path=_index_path(), graph_path=_graph_path(), revision=current_revision(),
-    )
-
-
 class IngestConflictError(RuntimeError):
     """A known retryable edit conflict with a constant public message."""
-
-
-def _ingest_snapshot_current(job: _IngestJob, snapshot: _IngestSnapshot, epoch: int) -> bool:
-    _require_available_storage()
-    if job.status == "cancelled":
-        job.progress_stage = "Cancelled"
-        return False
-    if current_epoch() != epoch:
-        job.status = "cancelled"
-        job.progress_stage = "Cancelled"
-        job.error = "Data was cleared while this job was running."
-        return False
-    if current_revision() != snapshot.revision:
-        raise IngestConflictError("The knowledge base changed during ingestion. Please retry with the updated materials.")
-    return True
 
 
 def _merge_concurrent_illustrations(candidate: GraphBuilder) -> bool:
@@ -1183,242 +1151,240 @@ def _merge_concurrent_illustrations(candidate: GraphBuilder) -> bool:
     return changed
 
 
-def _ingest(job: _IngestJob, staged: list[StagedFile], epoch: int, job_dir: Path) -> None:
-    """Finish cleanup after a cancelled producer has stopped creating files."""
-    try:
-        _build_ingest(job, staged, epoch, job_dir)
-    finally:
-        if job.status == "cancelled":
-            run_locked(_cleanup_ingest_job, job, staged, job_dir)
+@dataclasses.dataclass(frozen=True)
+class IngestAttempt:
+    """Builds one workspace revision and owns its unpublished files until cleanup."""
 
+    job: IngestJob
+    staged: list[StagedFile]
+    epoch: int
+    directory: Path
 
-def _build_ingest(job: _IngestJob, staged: list[StagedFile], epoch: int, job_dir: Path) -> None:
-    """Build an independent candidate without holding the shared mutation lock."""
-    snapshot = run_locked(_snapshot_ingest, job, epoch, job_dir)
-    if snapshot is None:
-        return
-    stage_started = time.perf_counter()
-    # Stage 1 — per-file chunking (Ollama vision calls for slides; CPU for PDFs)
-    all_chunks: list[Chunk] = []
-    failed: list[str] = []
-    for item in staged:
-        if not run_locked(_ingest_snapshot_current, job, snapshot, epoch):
-            return
-        job.progress_stage = f"Chunking {item.filename}…"
-        try:
-            chunks = _parse_staged_file(item, snapshot.config)
-            all_chunks.extend(chunks)
-            logger.info(f"  {item.filename} → {len(chunks)} chunk(s)")
-        except Exception as exc:  # noqa: BLE001
-            logger.error("File ingestion failed (%s)", type(exc).__name__)
-            cleanup_attempt_assets(item, _workspace_dir("staging"), _workspace_dir("processed"))
-            failed.append(item.original_filename)
+    @property
+    def candidate_graph(self) -> Path:
+        return self.directory / "candidate" / "graph.json"
 
-    if not all_chunks:
-        raise ValueError(f"No chunks produced. Failed: {', '.join(failed) or 'none'}")
-    logger.info("Ingestion stage parsing: %.3fs (%d files, %d passages)",
-                time.perf_counter() - stage_started, len(staged), len(all_chunks))
+    @property
+    def candidate_index(self) -> Path:
+        return self.directory / "candidate" / "faiss.index"
 
-    if not run_locked(_ingest_snapshot_current, job, snapshot, epoch):
-        return
-
-    # Expensive or fallible work uses a separate candidate until commit.
-    replaced_sources = {chunk.source_id for chunk in all_chunks}
-    replaced_sources.update(_legacy_sources_replaced(staged, all_chunks, snapshot.stored))
-    stored = snapshot.stored
-    old_chunk_ids = [chunk.id for chunk in stored if chunk.source_id in replaced_sources]
-    candidate_chunks = [chunk for chunk in stored if chunk.source_id not in replaced_sources] + all_chunks
-    if hosted_mode() and len(candidate_chunks) > MAX_CHUNKS:
-        raise ValueError(f"A workspace supports at most {MAX_CHUNKS} chunks.")
-    candidate_dir = job_dir / "candidate"
-    candidate_graph_path = candidate_dir / "graph.json"
-    builder = snapshot.builder
-    if old_chunk_ids:
-        stats = reconcile_graph_sources(builder.graph, old_chunk_ids)
-        if any(stats.values()):
-            logger.info(f"Graph reconciled after source replacement: {stats}")
-
-    job.progress_stage = "Building source index and document concepts…"
-    candidate_index_path = candidate_dir / "faiss.index"
-    def build_index():
-        started = time.perf_counter()
-        index = VectorIndex(snapshot.embedder)
-        index.build(candidate_chunks, reuse_from=snapshot.vector_index, previous_chunks=stored)
-        index.save(candidate_index_path)
-        logger.info("Ingestion stage embedding and index: %.3fs", time.perf_counter() - started)
-        return index
-
-    def build_graph():
-        return _run_graph_pipeline(
-            all_chunks,
-            [item.original_filename for item in staged],
-            candidate_graph_path,
-            snapshot.config,
-            builder,
-            snapshot.embedder,
-            warm_cache=False,
-            context_chunks=candidate_chunks,
-            on_progress=lambda stage: setattr(job, "progress_stage", stage),
+    def _snapshot(self) -> _IngestSnapshot | None:
+        _require_available_storage()
+        if self.job.status == "cancelled":
+            return None
+        if current_epoch() != self.epoch:
+            self.job.status = "cancelled"
+            self.job.progress_stage = "Cancelled"
+            self.job.error = "Data was cleared before this job started."
+            return None
+        self.job.status = "running"
+        self.candidate_graph.parent.mkdir(parents=True, exist_ok=True)
+        return _IngestSnapshot(
+            stored=state.store.get_all_chunks(), vector_index=state.vector_index,
+            embedder=state.embedder, config=state.config,
+            builder=_require_graph_builder().clone(self.candidate_graph),
+            index_path=_index_path(), graph_path=_graph_path(), revision=current_revision(),
         )
 
-    # Native model inference already has one shared bounded resource gate.
-    # Overlap its CPU work with provider I/O without publishing either candidate
-    # early. Context-scoped workspace paths and credentials follow both tasks.
-    new_index, apply_result = map_bounded(
-        lambda build: build(), [build_index, build_graph], max_workers=2,
-    )
+    def is_current(self, snapshot: _IngestSnapshot) -> bool:
+        _require_available_storage()
+        if self.job.status == "cancelled":
+            self.job.progress_stage = "Cancelled"
+            return False
+        if current_epoch() != self.epoch:
+            self.job.status = "cancelled"
+            self.job.progress_stage = "Cancelled"
+            self.job.error = "Data was cleared while this job was running."
+            return False
+        if current_revision() != snapshot.revision:
+            raise IngestConflictError("The knowledge base changed during ingestion. Please retry with the updated materials.")
+        return True
 
-    if hosted_mode():
-        from backend.utils.assets import attach_source_illustrations
-        if attach_source_illustrations(builder.graph, candidate_chunks, _workspace_dir("processed")):
+    def run(self) -> None:
+        try:
+            snapshot = run_locked(self._snapshot)
+            if snapshot is not None:
+                self._build(snapshot)
+        finally:
+            if self.job.status == "cancelled":
+                run_locked(self.cleanup)
+
+    def _build(self, snapshot: _IngestSnapshot) -> None:
+        stage_started = time.perf_counter()
+        all_chunks: list[Chunk] = []
+        failed: list[str] = []
+        for item in self.staged:
+            if not run_locked(self.is_current, snapshot):
+                return
+            self.job.progress_stage = f"Chunking {item.filename}…"
+            try:
+                chunks = _parse_staged_file(item, snapshot.config)
+                all_chunks.extend(chunks)
+                logger.info(f"  {item.filename} → {len(chunks)} chunk(s)")
+            except Exception as exc:  # noqa: BLE001
+                logger.error("File ingestion failed (%s)", type(exc).__name__)
+                cleanup_attempt_assets(item, _workspace_dir("staging"), _workspace_dir("processed"))
+                failed.append(item.original_filename)
+
+        if not all_chunks:
+            raise ValueError(f"No chunks produced. Failed: {', '.join(failed) or 'none'}")
+        logger.info("Ingestion stage parsing: %.3fs (%d files, %d passages)",
+                    time.perf_counter() - stage_started, len(self.staged), len(all_chunks))
+
+        if not run_locked(self.is_current, snapshot):
+            return
+
+        replacement = SourceReplacement.prepare(self.staged, all_chunks, snapshot.stored, _workspace_dir("raw"))
+        if hosted_mode() and len(replacement.passages) > MAX_CHUNKS:
+            raise ValueError(f"A workspace supports at most {MAX_CHUNKS} chunks.")
+        builder = snapshot.builder
+        if replacement.retired_chunk_ids:
+            stats = reconcile_graph_sources(builder.graph, replacement.retired_chunk_ids)
+            if any(stats.values()):
+                logger.info(f"Graph reconciled after source replacement: {stats}")
+
+        self.job.progress_stage = "Building source index and document concepts…"
+        def build_index():
+            started = time.perf_counter()
+            index = VectorIndex(snapshot.embedder)
+            index.build(replacement.passages, reuse_from=snapshot.vector_index, previous_chunks=snapshot.stored)
+            index.save(self.candidate_index)
+            logger.info("Ingestion stage embedding and index: %.3fs", time.perf_counter() - started)
+            return index
+
+        def build_graph():
+            return _run_graph_pipeline(
+                all_chunks,
+                [item.original_filename for item in self.staged],
+                self.candidate_graph,
+                snapshot.config,
+                builder,
+                snapshot.embedder,
+                warm_cache=False,
+                context_chunks=replacement.passages,
+                on_progress=lambda stage: setattr(self.job, "progress_stage", stage),
+            )
+
+        # Native model inference already has one shared bounded resource gate.
+        # Overlap its CPU work with provider I/O without publishing either candidate
+        # early. Context-scoped workspace paths and credentials follow both tasks.
+        new_index, apply_result = map_bounded(
+            lambda build: build(), [build_index, build_graph], max_workers=2,
+        )
+
+        if hosted_mode():
+            from backend.utils.assets import attach_source_illustrations
+            if attach_source_illustrations(builder.graph, replacement.passages, _workspace_dir("processed")):
+                builder.save()
+                export_graph(builder.graph, self.candidate_graph)
+            validate_workspace_data(replacement.passages, builder.graph)
+
+        try:
+            warm_graph_retriever(builder.graph, snapshot.embedder)
+        except Exception as exc:
+            apply_result.warnings.append(f"Graph cache warmup failed: {exc}")
+
+        run_locked(self.publish, snapshot, replacement, new_index, apply_result, failed)
+
+    def publish(
+        self, snapshot: _IngestSnapshot, replacement: SourceReplacement, new_index: VectorIndex,
+        apply_result: ApplyResult, failed: list[str],
+    ) -> None:
+        if not self.is_current(snapshot):
+            return
+        builder = snapshot.builder
+        index_path, graph_path = snapshot.index_path, snapshot.graph_path
+        if _merge_concurrent_illustrations(builder):
             builder.save()
-            export_graph(builder.graph, candidate_graph_path)
-        validate_workspace_data(candidate_chunks, builder.graph)
+            export_graph(builder.graph, self.candidate_graph)
+        files = replacement.publication_files(
+            [(self.candidate_index, index_path),
+             (self.candidate_index.with_suffix(".json"), index_path.with_suffix(".json")),
+             (self.candidate_graph, graph_path)],
+            state.graph_builder.graph, builder.graph, _workspace_dir("processed"), keep_originals=not hosted_mode(),
+        )
+        final_builder = builder.clone(graph_path)
+        prepared_result = IngestResponse(
+            files_processed=len(self.staged) - len(failed),
+            chunks_produced=len(replacement.incoming),
+            topics_added=apply_result.topics_added,
+            subtopics_added=apply_result.subtopics_added,
+            contents_added=apply_result.contents_added,
+            related_edges_added=apply_result.related_edges_added,
+            graph_nodes=builder.node_count(),
+            graph_edges=builder.edge_count(),
+            failed=failed,
+            ingested_source_ids=sorted(replacement.source_ids),
+            warnings=apply_result.warnings[:20],
+        )
+        self.job.progress_stage = "Publishing documents…"
+        _workspace_publisher().publish(
+            files,
+            lambda transaction_id: state.store.replace_sources(
+                replacement.incoming, replaced_source_ids=replacement.replaced_ids, transaction_id=transaction_id
+            ),
+            graph=final_builder, index=new_index, index_loaded=True,
+            committed_message="Upload was saved", outcome=self.job.publication,
+            expected_sql_bytes=2 * sum(len(chunk.model_dump_json().encode("utf-8")) for chunk in replacement.incoming),
+        )
+        self.job.result = prepared_result
+        self.job.progress_stage = "Done"
+        self.job.status = "done"
 
-    try:
-        warm_graph_retriever(builder.graph, snapshot.embedder)
-    except Exception as exc:
-        apply_result.warnings.append(f"Graph cache warmup failed: {exc}")
+    def cleanup(self) -> None:
+        """Decide and clean under the same lock used to begin publication.
 
-    run_locked(
-        _publish_ingest, job, staged, epoch, snapshot, all_chunks, failed,
-        replaced_sources, candidate_chunks, new_index, candidate_graph_path, candidate_index_path, apply_result,
-    )
+        Cancellation of the awaiting task does not stop its ingestion thread. The
+        decision must remain locked through deletion so that a not-started worker
+        cannot begin committing while cleanup removes its derived source images.
+        """
+        cleanup_safe = self.job.publication.status in {"not_started", "rolled_back"}
+        if cleanup_safe and self.job.status in {"queued", "running"}:
+            # Staging deletion can fail on Windows. Fence a surviving worker even
+            # when its raw candidate remains after the derived images are removed.
+            self.job.status = "cancelled"
+            self.job.progress_stage = "Cancelled"
+            self.job.error = "Ingestion was cancelled before publication."
+        if self.job.status != "done" and cleanup_safe:
+            for item in self.staged:
+                cleanup_attempt_assets(item, _workspace_dir("staging"), _workspace_dir("processed"))
+        if self.job.status == "done" or cleanup_safe:
+            remove_staging(self.directory, _workspace_dir("staging"))
+        prune_terminal_jobs(_jobs)
 
-
-def _publish_ingest(
-    job, staged, epoch, snapshot, all_chunks, failed, replaced_sources, candidate_chunks,
-    new_index, candidate_graph_path, candidate_index_path, apply_result,
-) -> None:
-    if not _ingest_snapshot_current(job, snapshot, epoch):
-        return
-    builder = snapshot.builder
-    index_path, graph_path = snapshot.index_path, snapshot.graph_path
-    files: list[tuple[Path | None, Path]] = []
-    new_sources = {chunk.source_id for chunk in all_chunks}
-    for item in staged:
-        if item.source_id in new_sources and not hosted_mode():
-            destination = (_workspace_dir("raw") / item.source_id / item.filename).resolve()
-            if _workspace_dir("raw").resolve() not in destination.parents:
-                raise UploadRejected("Unsafe source path.")
-            files.append((item.path, destination))
-    files.extend([
-        (candidate_index_path, index_path),
-        (candidate_index_path.with_suffix(".json"), index_path.with_suffix(".json")),
-        (candidate_graph_path, graph_path),
-    ])
-    if _merge_concurrent_illustrations(builder):
-        builder.save()
-        export_graph(builder.graph, candidate_graph_path)
-    modalities = {chunk.source_id: chunk.modality for chunk in all_chunks}
-    legacy_replacements = []
-    for item in staged:
-        legacy = Path(item.original_filename).stem
-        if legacy in replaced_sources and item.source_id in modalities:
-            path = resolve_raw_source(_workspace_dir("raw"), item.original_filename)
-            if path is not None and path.parent == _workspace_dir("raw").resolve():
-                legacy_replacements.append(LegacyReplacement(legacy, modalities[item.source_id], path))
-    retired = plan_retired_assets(
-        snapshot.stored, candidate_chunks, replaced_sources,
-        state.graph_builder.graph, builder.graph,
-        raw_root=_workspace_dir("raw"), processed_root=_workspace_dir("processed"),
-        legacy_replacements=legacy_replacements,
-    )
-    destinations = {destination.resolve() for _, destination in files}
-    files.extend((None, path) for path in retired if path.resolve() not in destinations)
-    final_builder = builder.clone(graph_path)
-    prepared_result = IngestResponse(
-        files_processed=len(staged) - len(failed),
-        chunks_produced=len(all_chunks),
-        topics_added=apply_result.topics_added,
-        subtopics_added=apply_result.subtopics_added,
-        contents_added=apply_result.contents_added,
-        related_edges_added=apply_result.related_edges_added,
-        graph_nodes=builder.node_count(),
-        graph_edges=builder.edge_count(),
-        failed=failed,
-        ingested_source_ids=sorted({chunk.source_id for chunk in all_chunks}),
-        warnings=apply_result.warnings[:20],
-    )
-    job.progress_stage = "Publishing documents…"
-    _workspace_publisher().publish(
-        files,
-        lambda transaction_id: state.store.replace_sources(
-            all_chunks, replaced_source_ids=replaced_sources, transaction_id=transaction_id
-        ),
-        graph=final_builder, index=new_index, index_loaded=True,
-        committed_message="Upload was saved", outcome=job.publication,
-        expected_sql_bytes=2 * sum(len(chunk.model_dump_json().encode("utf-8")) for chunk in all_chunks),
-    )
-    job.result = prepared_result
-    job.progress_stage = "Done"
-    job.status = "done"
+    async def run_queued(self) -> None:
+        try:
+            async with _ingest_queue:
+                await asyncio.to_thread(self.run)
+        except Exception as exc:  # noqa: BLE001
+            from backend.llm import LLMError
+            from backend.utils.processes import ProcessingLimitError
+            logger.error("Ingest job %s failed (%s)", self.job.job_id, type(exc).__name__)
+            if isinstance(exc, UploadRejected):
+                self.job.error = exc.detail
+            elif isinstance(exc, (IngestConflictError, LLMError, ProcessingLimitError)):
+                self.job.error = str(exc)
+            else:
+                self.job.error = "Ingestion failed. Please check the file and try again."
+            self.job.progress_stage = "Failed"
+            self.job.status = "failed"
+        finally:
+            await asyncio.to_thread(run_locked, self.cleanup)
 
 
-def _ingest_locked(job: _IngestJob, staged: list[StagedFile], epoch: int, job_dir: Path) -> None:
-    """Compatibility entry point for callers already holding the mutation lock."""
-    _ingest(job, staged, epoch, job_dir)
-
-
-async def _run_ingest_job(
-    job: _IngestJob,
-    staged: list[StagedFile],
-    job_dir: Path,
-    epoch: int,
-) -> None:
-    """
-    Background task: serializes builds while only snapshot/publication hold
-    the mutation lock. Parsing and model calls run in a worker thread.
-    """
-    try:
-        async with _ingest_queue:
-            await asyncio.to_thread(_ingest, job, staged, epoch, job_dir)
-    except Exception as exc:  # noqa: BLE001
-        from backend.llm import LLMError
-        from backend.utils.processes import ProcessingLimitError
-        logger.error("Ingest job %s failed (%s)", job.job_id, type(exc).__name__)
-        if isinstance(exc, UploadRejected):
-            job.error = exc.detail
-        elif isinstance(exc, (IngestConflictError, LLMError, ProcessingLimitError)):
-            job.error = str(exc)
-        else:
-            job.error = "Ingestion failed. Please check the file and try again."
-        job.progress_stage = "Failed"
-        job.status = "failed"
-    finally:
-        await asyncio.to_thread(run_locked, _cleanup_ingest_job, job, staged, job_dir)
-
-
-def _cleanup_ingest_job(job: _IngestJob, staged: list[StagedFile], job_dir: Path) -> None:
-    """Decide and clean under the same lock used to begin publication.
-
-    Cancellation of the awaiting task does not stop its ingestion thread. The
-    decision must remain locked through deletion so that a not-started worker
-    cannot begin committing while cleanup removes its derived source images.
-    """
-    cleanup_safe = job.publication.status in {"not_started", "rolled_back"}
-    if cleanup_safe and job.status in {"queued", "running"}:
-        # Staging deletion can fail on Windows. Fence a surviving worker even
-        # when its raw candidate remains after the derived images are removed.
-        job.status = "cancelled"
-        job.progress_stage = "Cancelled"
-        job.error = "Ingestion was cancelled before publication."
-    if job.status != "done" and cleanup_safe:
-        for item in staged:
-            cleanup_attempt_assets(item, _workspace_dir("staging"), _workspace_dir("processed"))
-    if job.status == "done" or cleanup_safe:
-        remove_staging(job_dir, _workspace_dir("staging"))
-    prune_terminal_jobs(_jobs)
+def _register_ingest(job_id: str, staged: list[StagedFile], job_dir: Path, epoch: int) -> IngestAttempt:
+    job = IngestJob(job_id=job_id)
+    register_job(_jobs, job_id, job)
+    return IngestAttempt(job, staged, epoch, job_dir)
 
 
 def _admit_ingest_job(job_id: str, staged: list[StagedFile], job_dir: Path, epoch: int) -> IngestJobResponse:
-    job = _IngestJob(job_id=job_id)
     try:
-        register_job(_jobs, job_id, job)
+        attempt = _register_ingest(job_id, staged, job_dir, epoch)
     except JobCapacityError as exc:
         remove_staging(job_dir, _workspace_dir("staging"))
         raise HTTPException(status_code=429, detail=str(exc)) from exc
-    _spawn(_run_ingest_job(job, staged, job_dir, epoch))
+    _spawn(attempt.run_queued())
     return IngestJobResponse(job_id=job_id, status="queued")
 
 
@@ -1510,7 +1476,11 @@ def health() -> dict[str, Any]:
     # Public endpoint — deliberately reveals nothing about stored data.
     from backend.utils.uploads import SUPPORTED_EXT
     extensions = sorted(SUPPORTED_EXT - (VIDEO_EXT | AUDIO_EXT) if hosted_mode() else SUPPORTED_EXT)
-    return {"status": "ok", "features": {"hosted": hosted_mode(), "file_types": extensions, "accepted_extensions": extensions, "max_file_bytes": max_upload_bytes(), "query_modes": ["fast", "thorough"]}}
+    return {"status": "ok", "features": {
+        "hosted": hosted_mode(), "file_types": extensions, "accepted_extensions": extensions,
+        "max_file_bytes": max_upload_bytes(), "max_batch_bytes": max_upload_batch_bytes(), "max_batch_files": MAX_BATCH_FILES,
+        "resumable_uploads": True, "upload_chunk_bytes": RESUMABLE_CHUNK_BYTES, "query_modes": ["fast", "thorough"],
+    }}
 
 
 @app.get(MODEL_CATALOG_PATH)
@@ -1635,7 +1605,7 @@ async def workspace_import(
                 ),
                 graph=candidate.graph_builder.clone(_graph_path()),
                 index=candidate.vector_index, index_loaded=bool(chunks),
-                replaces_workspace=True, committed_message="Workspace was restored",
+                replaces_workspace=True, committed_message="Workspace was restored", finish_adoption=state.uploads.reset,
             )
             return {"loaded": True, "version": current_revision()}
         finally:
@@ -1873,14 +1843,6 @@ def _no_documents_response() -> QueryResponse:
 
 
 @dataclasses.dataclass(frozen=True)
-class _PreparedQuery:
-    question: str
-    retrieval_result: RetrievalResult
-    config: dict
-    revision: int
-
-
-@dataclasses.dataclass(frozen=True)
 class _QuerySnapshot:
     question: str
     config: dict
@@ -1890,6 +1852,20 @@ class _QuerySnapshot:
     graph_builder: GraphBuilder | None
     store: DocumentStore
     embedder: Embedder
+
+    @cached_property
+    def source_limit(self) -> int | None:
+        return multi_document_source_limit(self.question) or None
+
+    @locked
+    def retrieve(self, question: str, mode: str) -> RetrievalResult:
+        from backend.self_rag.multi_hop_reasoner import retrieve_for_mode
+
+        _require_current_revision(self.revision)
+        return retrieve_for_mode(
+            question, mode, self.vector_index, self.graph_builder, self.store, self.embedder, self.config,
+            source_limit=self.source_limit,
+        )
 
 
 def _prepare_query(request: QueryRequest) -> _QuerySnapshot | QueryResponse:
@@ -1934,15 +1910,6 @@ def _prepare_query(request: QueryRequest) -> _QuerySnapshot | QueryResponse:
     )
 
 
-def _retrieve_query(snapshot: _QuerySnapshot, question: str, mode: str) -> RetrievalResult:
-    from backend.self_rag.multi_hop_reasoner import retrieve_for_mode
-    _require_current_revision(snapshot.revision)
-    return retrieve_for_mode(
-        question, mode, snapshot.vector_index, snapshot.graph_builder,
-        snapshot.store, snapshot.embedder, snapshot.config,
-    )
-
-
 @app.post("/api/query", response_model=QueryResponse)
 @inference_limited
 def query(request: QueryRequest) -> QueryResponse:
@@ -1950,17 +1917,11 @@ def query(request: QueryRequest) -> QueryResponse:
     if isinstance(snapshot, QueryResponse):
         return snapshot
 
-    # Decomposition, routing, and reflection may call a provider. Only the
-    # synchronous retrieval callback touches shared knowledge under the lock.
-    retrieval_result = reason(
+    retrieval_result = reason_with_retrieval(
         question=snapshot.question,
-        vector_index=snapshot.vector_index,
-        graph_builder=snapshot.graph_builder,
-        store=snapshot.store,
-        embedder=snapshot.embedder,
         config=snapshot.config,
+        retrieve=snapshot.retrieve,
         force_routing_mode=snapshot.routing_mode,
-        retrieve_callback=lambda subquestion, mode: run_locked(_retrieve_query, snapshot, subquestion, mode),
     )
     run_locked(_require_current_revision, snapshot.revision)
 
@@ -1977,17 +1938,13 @@ def query(request: QueryRequest) -> QueryResponse:
         )
         retrieval_result = retrieval_result.model_copy(update={"chunks": reranked_chunks})
 
-    prepared = _PreparedQuery(snapshot.question, retrieval_result, snapshot.config, snapshot.revision)
-
-    # Generation and answer reflection consume detached retrieval models, so
-    # their network waits need not block graph reads or another question.
-    gen: GenerationResult = generate(
-        question=prepared.question,
-        retrieval_result=prepared.retrieval_result,
-        config=prepared.config,
+    gen = generate(
+        question=snapshot.question,
+        retrieval_result=retrieval_result,
+        config=snapshot.config,
     )
 
-    return run_locked(_finish_query, request, prepared, gen)
+    return run_locked(_finish_query, request, snapshot.revision, retrieval_result, gen)
 
 
 def _require_current_revision(revision: int) -> None:
@@ -1999,16 +1956,16 @@ def _require_current_revision(revision: int) -> None:
         )
 
 
-def _finish_query(request: QueryRequest, prepared: _PreparedQuery, gen: GenerationResult) -> QueryResponse:
-    _require_current_revision(prepared.revision)
+def _finish_query(request: QueryRequest, revision: int, result: RetrievalResult, gen: GenerationResult) -> QueryResponse:
+    _require_current_revision(revision)
 
     return QueryResponse(
         content=gen.answer,
         routing_mode=request.routing_mode or gen.routing_mode,
-        evidence=_chunks_to_evidence(prepared.retrieval_result, gen.citations),
+        evidence=_chunks_to_evidence(result, gen.citations),
         cited_chunk_ids=gen.evidence_chunk_ids,
         reflection=ReflectionVerdictResponse(**gen.reflection.model_dump()),
-        hops=prepared.retrieval_result.subgraph_node_keys,
+        hops=result.subgraph_node_keys,
     )
 
 
@@ -2059,6 +2016,7 @@ def _clear_data_reserved() -> dict[str, Any]:
             # the changed epoch and exits; repeated clears cannot bypass the cap.
             prune_terminal_jobs(_jobs, max_completed=0)
         _issued_uploads.clear()
+        state.uploads.reset()
 
     deleted_chunks = _workspace_publisher(manager).publish(
         [(None, path) for path in sorted(paths)],
@@ -2213,6 +2171,57 @@ def get_ingest_job(job_id: str) -> IngestJobStatusResponse:
         result=job.result,
         error=job.error,
     )
+
+
+def _upload_context() -> tuple[UploadSessions, str | None]:
+    _require_available_storage()
+    if state.store is None:
+        raise HTTPException(503, "Document store not initialized.")
+    return state.uploads, _requested_local_workspace.get()
+
+
+def _create_upload(manifest: UploadManifest) -> dict:
+    sessions, owner = _upload_context()
+    try:
+        checked = _validate_batch([(file.name, file.type or None) for file in manifest.files], set())
+        for file in manifest.files:
+            validate_declared_size(file.size)
+        if sum(file.size for file in manifest.files) > max_upload_batch_bytes():
+            raise HTTPException(413, "The selected files exceed the upload batch limit.")
+
+        def stage(directory: Path) -> list[StagedFile]:
+            staged = []
+            for index, item in enumerate(checked):
+                name = f"{item.source_id}_{directory.name}{Path(item.filename).suffix.lower()}"
+                staged.append(StagedFile(
+                    staged_path(directory, index, name), item.filename, item.original_filename,
+                    item.source_id, manifest.files[index].slides,
+                ))
+            return staged
+
+        workspace = current_workspace.get()
+        return sessions.create(manifest, owner, _workspace_dir("staging"), stage,
+                               workspace.check_disk_budget if workspace else None)
+    except UploadRejected as exc:
+        raise HTTPException(exc.status, exc.detail) from exc
+
+
+def _admit_upload(batch: UploadBatch, loop: asyncio.AbstractEventLoop) -> str:
+    job_id = batch.directory.name
+    if batch.admitted:
+        existing = _jobs.get(job_id)
+        return existing.status if existing is not None else "submitted"
+    try:
+        attempt = _register_ingest(job_id, batch.files, batch.directory, current_epoch())
+    except JobCapacityError as exc:
+        raise HTTPException(429, str(exc), headers={"Retry-After": "2"}) from exc
+    # This callback inherits the submitting request's workspace and provider context.
+    loop.call_soon_threadsafe(lambda: _spawn(attempt.run_queued()))
+    batch.admitted = True
+    return attempt.job.status
+
+
+app.include_router(upload_router(_upload_context, _create_upload, _admit_upload))
 
 
 @app.post("/api/ingest", response_model=IngestJobResponse, status_code=202)
@@ -2423,18 +2432,20 @@ def get_graph_node_detail(
     evidence_offset: Annotated[int, Query(ge=0)] = 0,
     evidence_limit: Annotated[int | None, Query(ge=1, le=MAX_PAGE_SIZE)] = None,
 ) -> GraphNodeDetailResponse:
-    """Return node metadata and resolve the requested page of source references."""
+    """Resolve inline and legacy evidence. Unpaged reads preserve the editable inline IDs."""
     graph = _require_graph_builder().graph
     if node_id not in graph or graph.nodes[node_id].get("node_type") == "chunk_ref":
         raise HTTPException(404, "Graph node not found.")
 
     attrs = graph.nodes[node_id]
-    references = list(dict.fromkeys(attrs.get("source_ids", [])))
+    references = node_evidence_refs(graph, node_id)
+    page = references
     if evidence_limit is not None or evidence_offset:
         end = evidence_offset + evidence_limit if evidence_limit is not None else None
-        attrs = {**attrs, "source_ids": references[evidence_offset:end]}
+        page = references[evidence_offset:end]
+        attrs = {**attrs, "source_ids": page}
     base = _node_to_response(node_id, attrs)
-    return GraphNodeDetailResponse(**base.model_dump(), evidence=_chunk_ids_to_evidence(base.source_ids),
+    return GraphNodeDetailResponse(**base.model_dump(), evidence=_chunk_ids_to_evidence(page),
                                    evidence_total=len(references))
 
 

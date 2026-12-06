@@ -4,7 +4,7 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::slice;
 
-#[derive(Clone, Copy)]
+#[derive(PartialEq)]
 struct Hit {
     score: f32,
     row: usize,
@@ -23,12 +23,6 @@ impl Ord for Hit {
 impl PartialOrd for Hit {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
-    }
-}
-
-impl PartialEq for Hit {
-    fn eq(&self, other: &Self) -> bool {
-        self.score == other.score && self.row == other.row
     }
 }
 

@@ -1,36 +1,29 @@
 import { useId, type ReactNode } from 'react'
-import type { OutlineNode, TopicBranch } from './useTopicBranches'
+import type { TopicExpansion, TopicNode } from './topicExpansion'
 import { PAGE_SIZE, type ExplorerPage } from './useExplorerPage'
 
 interface Props {
   page?: ExplorerPage
-  branches: ReadonlyMap<string, TopicBranch>
-  onSelect: (node: OutlineNode) => void
+  expansion: TopicExpansion
+  onSelect: (node: TopicNode) => void
   onPage: (id: string, offset: number) => void
   onOpen: (id: string) => void
 }
 
-export default function TopicOutline({ page, branches, onSelect, onPage, onOpen }: Props) {
+export default function TopicOutline({ page, expansion, onSelect, onPage, onOpen }: Props) {
   const prefix = useId()
   const roots = page?.nodes ?? []
-  const listed = new Set(roots.map(node => node.id))
-  const pinned = [...branches.values()].filter(({ node }) => node.node_type === 'topic' && !listed.has(node.id))
-  // A shared child has one expanded outline and one map node. Both parent rows can toggle it.
-  const parents = new Map<string, string>()
-  for (const branch of branches.values()) {
-    for (const node of branch.page?.nodes.slice(1) ?? []) {
-      if (node.node_type === 'subtopic' && !parents.has(node.id)) parents.set(node.id, branch.node.id)
-    }
-  }
+  const pinned = expansion.pinnedRoots(roots)
 
-  function row(node: OutlineNode, count?: number, parent?: string): ReactNode {
-    const branch = branches.get(node.id)
+  function row(node: TopicNode, count?: number, parent?: string): ReactNode {
+    const branch = expansion.open.get(node.id)
     const expandable = node.node_type === 'topic' || node.node_type === 'subtopic'
-    const ownsBranch = parent === undefined || parents.get(node.id) === parent
+    const ownsBranch = parent === undefined ||
+      (node.node_type === 'subtopic' && expansion.nodes.get(node.id)?.parent?.id === parent)
     const bodyId = prefix + encodeURIComponent(node.id)
     const result = branch?.page
     const total = result?.total ?? count
-    const children = result?.nodes.slice(1) ?? []
+    const children = result?.children ?? []
     const loading = branch && !branch.error && branch.offset !== result?.offset
     return <li key={node.id}>
       <button type="button" className="topic-outline-row" onClick={() => onSelect(node)}

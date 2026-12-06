@@ -28,6 +28,7 @@ from fastapi import HTTPException, Request
 
 from backend.db.document_store import DocumentStore
 from backend.graph.graph_builder import GraphBuilder
+from backend.ingestion.resumable import UploadSessions
 from backend.graph.schema import (
     EdgeInput, MAX_GRAPH_NAME, NODE_SCHEMA_VERSION, legacy_node_schema,
     normalize_legacy_edge_attrs, normalize_legacy_node_attrs, validate_node_attrs,
@@ -131,6 +132,7 @@ class Workspace:
         self.graph_builder = GraphBuilder(self.processed_dir / "graph.json")
         self.node_embedding_cache: dict = {}
         self.ingest_jobs: dict = {}
+        self.uploads = UploadSessions()
         self.lock = asyncio.Lock()
         self.mutation_lock = threading.RLock()
         self.illustration_worker = None
@@ -159,11 +161,13 @@ class Workspace:
         return total
 
     def check_disk_budget(self, additional_bytes: int = 0) -> None:
-        if self.disk_bytes() + additional_bytes > max_workspace_bytes():
+        self.uploads.expire()
+        if self.disk_bytes() + self.uploads.reserved_bytes + additional_bytes > max_workspace_bytes():
             from backend.utils.uploads import UploadRejected
             raise UploadRejected("This knowledge base exceeds the workspace storage limit. Remove materials or use another knowledge base.", status=413)
 
     def close(self) -> None:
+        self.uploads.reset()
         self.store.close()
         self._temporary.cleanup()
 
@@ -175,7 +179,8 @@ def copy_workspace_upload(source, destination: Path, limit: int) -> int:
     if ws is None:
         return copy_bounded(source, destination, limit)
     with reserve_model_resource(ws.mutation_lock):
-        remaining = max_workspace_bytes() - ws.disk_bytes()
+        ws.uploads.expire()
+        remaining = max_workspace_bytes() - ws.disk_bytes() - ws.uploads.reserved_bytes
         if remaining <= 0:
             raise UploadRejected("Workspace storage limit exceeded.", status=413)
         return copy_bounded(source, destination, min(limit, remaining))
@@ -201,7 +206,23 @@ class WorkspaceManager:
     async def expire_idle(self) -> None:
         while True:
             await asyncio.sleep(60)
-            await asyncio.to_thread(self.evict)
+            await asyncio.to_thread(self._expire_uploads_and_workspaces)
+
+    def _expire_uploads_and_workspaces(self) -> None:
+        self.evict()
+        with self._lock:
+            identifiers = list(self._workspaces)
+        for key in identifiers:
+            with self._lock:
+                ws = self._workspaces.get(key)
+                if ws is None or not ws.mutation_lock.acquire(blocking=False):
+                    continue
+                ws.active += 1
+            try:
+                ws.uploads.expire()
+            finally:
+                ws.mutation_lock.release()
+                self.release(ws, touch=False)
 
     def get(self, identifier: str) -> Workspace | None:
         with self._lock:
@@ -234,10 +255,11 @@ class WorkspaceManager:
                 ws.active += 1
             return ws
 
-    def release(self, ws: Workspace) -> None:
+    def release(self, ws: Workspace, *, touch: bool = True) -> None:
         with self._lock:
             ws.active -= 1
-            ws.last_used = time.monotonic()
+            if touch:
+                ws.last_used = time.monotonic()
             if ws.retired and not ws.busy:
                 ws.close()
 

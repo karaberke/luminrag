@@ -135,3 +135,9 @@ class Embedder:
     def dimension(self) -> int:
         """Embedding dimensionality of the underlying model."""
         return self._dimension
+
+
+def query_embedding(embedder: Embedder, text: str) -> np.ndarray:
+    """Encode a search query, supporting embedders that only implement embed_one."""
+    encode = getattr(embedder, "embed_query", None)
+    return encode(text) if encode is not None else embedder.embed_one(text)

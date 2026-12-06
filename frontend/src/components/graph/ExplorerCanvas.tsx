@@ -3,7 +3,7 @@ import { SigmaContainer, useRegisterEvents, useSigma } from '@react-sigma/core'
 import type { GraphData } from '../../types'
 import { useTheme } from '../../theme'
 import { fitGraphBounds } from '../../utils/graphViewport'
-import { graphOptions } from './graphStyles'
+import { browseMapSettings, graphOptions } from './graphStyles'
 import { toGraphology } from './toGraphology'
 import '@react-sigma/core/lib/style.css'
 
@@ -37,8 +37,7 @@ export default function ExplorerCanvas({ data, focusId, readingSize, onSelect }:
   const { theme } = useTheme()
   const options = useMemo(() => {
     const base = graphOptions(theme === 'dark', readingSize / 100)
-    return { ...base, settings: { ...base.settings, enableNodeDrag: false, enableEdgeEvents: false,
-      inertiaDuration: 0, zoomDuration: 0, doubleClickZoomingDuration: 0 } }
+    return { ...base, settings: { ...base.settings, ...browseMapSettings } }
   }, [theme, readingSize])
   const graph = useMemo(() => {
     const renderGraph = toGraphology(data)

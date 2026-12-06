@@ -28,7 +28,7 @@ import numpy as np
 from backend.db.document_store import DocumentStore
 from backend.credentials import is_hosted
 from backend.native import top_k_rows
-from backend.retrieval.embedder import Embedder
+from backend.retrieval.embedder import Embedder, query_embedding
 from backend.schemas import Chunk, RetrievalResult
 
 logger = logging.getLogger(__name__)
@@ -184,7 +184,7 @@ class VectorIndex:
         if k <= 0:
             return []
         if query_vector is None:
-            query_vector = getattr(self._embedder, "embed_query", self._embedder.embed_one)(query)
+            query_vector = query_embedding(self._embedder, query)
         query_vector = np.asarray(query_vector, dtype=np.float32).reshape(-1)
         if query_vector.shape != (self._index.shape[1],) or not np.isfinite(query_vector).all():
             raise ValueError("Invalid query embedding.")

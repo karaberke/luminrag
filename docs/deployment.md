@@ -69,7 +69,7 @@ never to the app containers or image builds.
 
 The default backend ceiling is one CPU and 2 GiB RAM, including temporary
 files. It uses one model thread, one concurrent generation request, two cached
-workspaces, 64 MiB per workspace, and 10 MiB per uploaded file. The website and
+workspaces, 128 MiB per workspace, and 50 MiB per uploaded file. The website and
 connector have separate small resource limits. `COMPOSE_PARALLEL_LIMIT=1`
 reduces concurrent Docker operations during the first build. Limits on running
 containers do not cap image-build resource use. These settings are a pilot
@@ -95,12 +95,35 @@ Verify an upload, Dense/Graph/Hybrid answers, source citations/page navigation,
 graph edits/Undo, backup export/import and browser restore after restart before
 broad release. Check while Jellyfin or Immich is busy, not only when idle.
 
+For an existing installation made from the 10 MiB template, set
+`LUMINRAG_MAX_UPLOAD_BYTES=52428800` and `LUMIN_MAX_WORKSPACE_BYTES=134217728`
+in the deployment’s local `.env` to adopt the new limits. Compose preserves
+explicit overrides. The upload dialog reads the effective file limit from the server.
+
+For 128 MiB uploads on hosted Compose, edit the two existing entries in the
+deployment's `.env` before rebuilding:
+
+```dotenv
+LUMINRAG_MAX_UPLOAD_BYTES=134217728
+LUMIN_MAX_WORKSPACE_BYTES=268435456
+```
+
+This sets both the file and batch limit to 128 MiB and gives each workspace
+256 MiB for existing materials, staged uploads and processing output. The
+resumable route sends parts of up to 4 MiB through nginx. The original multipart
+endpoint retains its hosted 100 MiB request budget plus framing.
+
 To update, export a browser backup, keep `.env` local, then run:
 
 ```bash
 git pull --ff-only
+sudo docker compose config --quiet
 sudo docker compose up -d --build --force-recreate --wait --wait-timeout 300
 ```
+
+After rebuilding, open `/api/health` on your hostname. For the 128 MiB settings,
+`features.max_file_bytes` and `features.max_batch_bytes` should both be
+`134217728`, and `features.resumable_uploads` should be `true`.
 
 Recreate all three services together: backend and connector share the website
 container's network namespace. `depends_on` coordinates startup and explicit

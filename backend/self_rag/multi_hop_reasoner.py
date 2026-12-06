@@ -5,8 +5,8 @@ Decomposes complex questions into sub-questions, retrieves and reflects on each,
 then merges all evidence into a single RetrievalResult for the generator.
 
 Public API:
+    reason_with_retrieval(question, config, retrieve, force_routing_mode=None)
     reason(question, vector_index, graph_builder, store, embedder, config)
-        -> RetrievalResult
 """
 
 from __future__ import annotations
@@ -15,15 +15,18 @@ import json
 import logging
 import re
 from collections.abc import Callable
+from functools import partial
 
 from pydantic import BaseModel, Field
 
 from backend.llm import structured
+from backend.retrieval.embedder import query_embedding
 from backend.schemas import Chunk, GraphTriple, RetrievalResult
 from backend.retrieval.query_router import route_query
 from backend.retrieval.vector_retriever import retrieve_dense
 from backend.retrieval.graph_retriever import retrieve_graph
 from backend.self_rag.self_rag_reflector import reflect_retrieval
+from backend.utils.query_intent import multi_document_source_limit
 
 logger = logging.getLogger(__name__)
 
@@ -147,14 +150,17 @@ def _retrieve_hybrid(
     store,
     embedder,
     config: dict,
+    *,
+    source_limit: int | None = None,
 ) -> RetrievalResult:
     """Merge dense and graph evidence in retrieval order."""
     # Reuse only within this retrieval and only across the same model instance.
     vector = None
     if embedder is not None and getattr(vector_index, "embedder", None) is embedder and graph_builder.graph:
-        vector = getattr(embedder, "embed_query", embedder.embed_one)(sub_q)
+        vector = query_embedding(embedder, sub_q)
     dense_result = retrieve_dense(sub_q, vector_index, store, config, query_vector=vector)
-    graph_result = retrieve_graph(sub_q, graph_builder, store, embedder, config, query_vector=vector)
+    graph_result = retrieve_graph(sub_q, graph_builder, store, embedder, config,
+                                  query_vector=vector, source_limit=source_limit)
     return _merge_results([dense_result, graph_result])
 
 
@@ -170,12 +176,15 @@ def retrieve_for_mode(
     store,
     embedder,
     config: dict,
+    *,
+    source_limit: int | None = None,
 ) -> RetrievalResult:
     """Dispatch retrieval independently of the decomposition and reflection LLM calls."""
     if mode == "hybrid":
-        return _retrieve_hybrid(sub_question, vector_index, graph_builder, store, embedder, config)
+        return _retrieve_hybrid(sub_question, vector_index, graph_builder, store, embedder, config,
+                                source_limit=source_limit)
     if mode == "graph":
-        return retrieve_graph(sub_question, graph_builder, store, embedder, config)
+        return retrieve_graph(sub_question, graph_builder, store, embedder, config, source_limit=source_limit)
     return retrieve_dense(sub_question, vector_index, store, config)
 
 
@@ -190,56 +199,42 @@ def reason(
     *,
     retrieve_callback: Callable[[str, str], RetrievalResult] | None = None,
 ) -> RetrievalResult:
-    """
-    Decompose a complex question, retrieve+reflect per sub-question, merge evidence.
+    """Run the reasoner with an existing collection of retrieval resources."""
+    if retrieve_callback is None:
+        retrieve_callback = partial(
+            retrieve_for_mode, vector_index=vector_index, graph_builder=graph_builder,
+            store=store, embedder=embedder, config=config, source_limit=multi_document_source_limit(question) or None,
+        )
+    return reason_with_retrieval(question, config, retrieve_callback, force_routing_mode)
 
-    Steps:
-      1. Decompose question into sub-questions via LLM.
-      2. For each sub-question: route → retrieve → reflect_retrieval.
-         Skip sub-questions with irrelevant or empty results.
-      3. Merge all passing RetrievalResults into one (deduped).
 
-    Args:
-        question:            Raw user question.
-        vector_index:        VectorIndex (from vector_retriever).
-        graph_builder:       GraphBuilder (from graph_builder).
-        store:               DocumentStore.
-        embedder:            Embedder (shared, used by graph retriever).
-        config:              Parsed config/llm.yaml.
-        force_routing_mode:  When set to "dense" or "graph", skip the query router
-                             and use this mode for every sub-question.
-        retrieve_callback:   Optional retrieval boundary, called with the sub-question
-                             and routing mode. A server can acquire its state lock,
-                             validate a captured revision, and call retrieve_for_mode
-                             here while the LLM calls run without holding that lock.
-                             Exceptions propagate, so stale work can be rejected.
-
-    Returns:
-        Merged RetrievalResult. Returns an empty result if nothing passes reflection.
-    """
+def reason_with_retrieval(
+    question: str,
+    config: dict,
+    retrieve: Callable[[str, str], RetrievalResult],
+    force_routing_mode: str | None = None,
+) -> RetrievalResult:
+    """Route subquestions, retrieve their evidence and merge the relevant results."""
     cfg = config.get("multi_hop_reasoner", {})
     sub_questions = [question] if config.get("query_mode") == "fast" else _decompose(question, cfg)
     logger.debug(f"Decomposed '{question}' → {len(sub_questions)} sub-questions")
+    # Decomposition can remove the words that make a comparison use hybrid retrieval.
+    mode_for_all = force_routing_mode
+    if mode_for_all is None and multi_document_source_limit(question):
+        mode_for_all = "hybrid"
 
     results: list[RetrievalResult] = []
     routed_modes: set[str] = set()
 
     for sub_q in sub_questions:
-        if force_routing_mode is not None:
-            mode = force_routing_mode
-            logger.debug(f"Using forced routing mode '{mode}' for sub-question: {sub_q!r}")
-        else:
-            mode = route_query(sub_q, config)
+        mode = mode_for_all if mode_for_all is not None else route_query(sub_q, config)
         routed_modes.add(mode)
 
         if mode == "none":
             logger.debug(f"Sub-question routed to 'none', skipping: {sub_q!r}")
             continue
 
-        if retrieve_callback is not None:
-            result = retrieve_callback(sub_q, mode)
-        else:
-            result = retrieve_for_mode(sub_q, mode, vector_index, graph_builder, store, embedder, config)
+        result = retrieve(sub_q, mode)
 
         # When the user forces a retrieval mode, skip the relevance gate — they
         # explicitly chose this path and expect results from it.

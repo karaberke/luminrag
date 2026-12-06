@@ -8,11 +8,11 @@
 | `ALLOWED_ORIGINS` | Exact allowed frontend origins, comma-separated; wildcard is rejected |
 | `HOST`, `PORT` | Listener address/port; hosted defaults 0.0.0.0:8000 |
 | `LUMIN_MAX_WORKSPACES` | Bounded workspace cache; default8 |
-| `LUMIN_MAX_WORKSPACE_BYTES` | Temporary workspace disk budget; default268435456 (2 5 6 MiB) |
+| `LUMIN_MAX_WORKSPACE_BYTES` | Temporary workspace disk budget in bytes. Hosted Compose defaults to 128 MiB, standalone hosted mode to 256 MiB. |
 | `FASTEMBED_CACHE_PATH` | Shared ONNX model cache; baked into the hosted image |
 | `LUMIN_MODEL_THREADS` | ONNX threads per model; default2 |
 | `LUMINRAG_INGEST_LLM_WORKERS` | Graph-extraction provider I/O ceiling; default8, hard maximum8; independent of CPU threads |
-| `LUMINRAG_MAX_UPLOAD_BYTES` | Per-file byte limit |
+| `LUMINRAG_MAX_UPLOAD_BYTES` | Per-file byte limit. Hosted defaults to 50 MiB (52428800 bytes) and supports an explicit limit up to 128 MiB for resumable uploads. Self-hosted defaults to 64 MiB. |
 | `LUMINRAG_MAX_CONCURRENT_INFERENCE` | Process-wide answer-generation admission bound |
 | `FORWARDED_ALLOW_IPS` | Optional exact trusted proxy IPs/CIDRs for client-IP limits; never set blindly to `*` |
 | `LUMINRAG_API_TOKEN` | Remote self-host access only |
@@ -76,6 +76,21 @@ survive candidate/publication cloning, so the first question does not rebuild
 the same node embeddings. Publication of passages, graph and vectors remains
 atomic; no unfinished graph is presented as complete. Processing time depends
 on document size, CPU availability, provider latency and server queueing.
+
+### Resumable ingestion
+
+Read `GET /api/health` for `features.resumable_uploads`, `upload_chunk_bytes`, `max_file_bytes`, `max_batch_bytes` and `max_batch_files`. Hosted requests use the workspace capability header. The client creates one random UUID4 for the batch and reuses it on retries.
+
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /api/ingest/uploads` | Send `{id, files: [{name, size, type, slides}]}`. Include the saved workspace generation. Creation returns ordered byte offsets and any previously admitted job ID. |
+| `GET /api/ingest/uploads/{id}` | Recover all confirmed offsets and the job receipt. For a new batch, save the `Upload-Generation` response header on the initial 404 before posting its manifest. |
+| `HEAD /api/ingest/uploads/{id}/files/{index}` | Read `Upload-Offset` and `Upload-Length` for a zero-based file index. |
+| `PATCH /api/ingest/uploads/{id}/files/{index}` | Send a nonempty raw slice with its `Upload-Offset`, `Content-Length` and `Content-Type: application/offset+octet-stream`. A 204 response carries the new offset. |
+| `POST /api/ingest/uploads/{id}/complete` | Submit the fully received batch to ingestion with the selected provider credentials. Repeated admission returns the same job ID in the current workspace. Poll `/api/ingest/jobs/{job_id}` for publication. |
+| `DELETE /api/ingest/uploads/{id}` | Cancel an unfinished batch and release its staging allocation. |
+
+Send `Tus-Resumable: 1.0.0` on file HEAD and PATCH requests. A 409 on PATCH means the client should read the checkpoint before sending more bytes. Creation and completion are LuminRAG-specific. [Design and recovery behavior](resumable-uploads.md)
 
 ### Model discovery and updates
 

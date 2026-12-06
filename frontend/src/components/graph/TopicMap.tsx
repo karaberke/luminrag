@@ -4,18 +4,18 @@ import { UndirectedGraph } from 'graphology'
 import { pathLine } from 'sigma/rendering'
 import type { SigmaEventPayload, SigmaNodeEventPayload } from 'sigma/types'
 import { useTheme } from '../../theme'
-import { graphOptions } from './graphStyles'
+import { browseMapSettings, graphOptions } from './graphStyles'
 import type { TopicMapData } from './TopicOverview'
 import TopicBranchLayer from './TopicBranchLayer'
 import { TopicBranches } from './topicBranches'
-import type { ExplorerPage } from './useExplorerPage'
+import type { TopicExpansion, TopicNode } from './topicExpansion'
 import '@react-sigma/core/lib/style.css'
 
 interface Props {
   data: TopicMapData
-  branches: readonly ExplorerPage[]
+  expansion: TopicExpansion
   readingSize: number
-  onSelect: (id: string) => void
+  onSelect: (node: TopicNode) => void
 }
 
 function MapControls({ onSelect, layer }: Pick<Props, 'onSelect'> & { layer: TopicBranches }) {
@@ -34,7 +34,7 @@ function MapControls({ onSelect, layer }: Pick<Props, 'onSelect'> & { layer: Top
       if (onBranch(payload)) return
       lastRoot.current = payload.node
       highlight(payload.node, false)
-      onSelect(payload.node)
+      onSelect({ id: payload.node, name: graph.getNodeAttribute(payload.node, 'name'), node_type: 'topic' })
     }
     register({
       enterNode: ({ node }) => highlight(node, true),
@@ -56,7 +56,7 @@ function MapControls({ onSelect, layer }: Pick<Props, 'onSelect'> & { layer: Top
   </div>
 }
 
-export default function TopicMap({ data, branches, readingSize, onSelect }: Props) {
+export default function TopicMap({ data, expansion, readingSize, onSelect }: Props) {
   const { theme } = useTheme()
   const seed = useMemo(() => {
     const positions = new Float32Array(data.nodes.length * 2)
@@ -114,17 +114,17 @@ export default function TopicMap({ data, branches, readingSize, onSelect }: Prop
       ...base,
       primitives: hasLoops ? undefined : { edges: { paths: [pathLine()] } },
       settings: {
-        ...base.settings, enableNodeDrag: false, enableEdgeEvents: false, nodeLabelEvents: false as const,
+        ...base.settings, ...browseMapSettings, nodeLabelEvents: false as const,
         hideEdgesOnMove: data.edges.length >= 10_000, hideLabelsOnMove: data.nodes.length >= 2000,
         labelGridCellSize: Math.max(75, Math.round(110 * readingSize / 100)), labelDensity: .8,
         labelRenderedSizeThreshold: data.nodes.length <= 12 || data.edges.length === 0 ? 0 : Math.max(4, 5 * readingSize / 100),
-        zoomToSizeRatioFunction: Math.sqrt, zoomDuration: 0, inertiaDuration: 0, doubleClickZoomingDuration: 0,
+        zoomToSizeRatioFunction: Math.sqrt,
       },
     }
   }, [theme, readingSize, data])
   if (!map) return <p className="topic-map-loading" role="status">Arranging topics…</p>
   return <SigmaContainer className="topic-map" graph={map.graph} options={options}>
-    <TopicBranchLayer layer={map.layer} pages={branches} readingSize={readingSize} onSelect={onSelect} />
+    <TopicBranchLayer layer={map.layer} expansion={expansion} readingSize={readingSize} onSelect={onSelect} />
     <MapControls onSelect={onSelect} layer={map.layer} />
   </SigmaContainer>
 }

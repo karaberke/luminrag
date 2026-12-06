@@ -30,8 +30,9 @@ import networkx as nx
 import numpy as np
 
 from backend.db.document_store import DocumentStore
+from backend.graph.evidence import iter_evidence_refs, node_evidence_refs
 from backend.graph.graph_builder import GraphBuilder
-from backend.retrieval.embedder import Embedder
+from backend.retrieval.embedder import Embedder, query_embedding
 from backend.schemas import GraphTriple, RetrievalResult
 from backend.utils.query_intent import multi_document_source_limit
 from backend.utils.resources import reserve_model_resource
@@ -187,7 +188,7 @@ def _find_anchors(
     if not all_keys:
         return []
 
-    q_emb = query_emb if query_emb is not None else getattr(embedder, "embed_query", embedder.embed_one)(query)
+    q_emb = query_emb if query_emb is not None else query_embedding(embedder, query)
 
     # --- Topic scoping ---
     topic_keys = [k for k in all_keys if graph.nodes[k].get("node_type") == "topic"]
@@ -242,22 +243,6 @@ def _find_anchors(
     return string_hits + [remaining[i] for i in top_idx]
 
 
-def _node_chunk_ids(graph: nx.MultiDiGraph, node_key: str, limit: int | None = None) -> list[str]:
-    """A node's own evidence chunk IDs (source_ids, then legacy chunk-ref leaves)."""
-    ids: dict[str, None] = {}
-    for chunk_id in graph.nodes[node_key].get("source_ids") or []:
-        if limit is not None and len(ids) >= limit:
-            return list(ids)
-        if isinstance(chunk_id, str):
-            ids[chunk_id] = None
-    for source, _, data in graph.in_edges(node_key, data=True):
-        if limit is not None and len(ids) >= limit:
-            break
-        if data.get("relation") == "EVIDENCE_OF" and graph.nodes[source].get("node_type") == "chunk_ref":
-            ids[source] = None
-    return list(ids)
-
-
 def _find_source_diverse_anchors(
     query: str,
     graph: nx.MultiDiGraph,
@@ -297,7 +282,7 @@ def _find_source_diverse_anchors(
         )
     ranked = sorted((-score, key) for score, key in zip(scores.tolist(), keys) if score >= relevance_threshold)
     ranked_keys = [key for _, key in ranked]
-    node_ids = {key: _node_chunk_ids(graph, key) for key in ranked_keys}
+    node_ids = {key: node_evidence_refs(graph, key) for key in ranked_keys}
     chunk_sources = store.get_chunk_sources(dict.fromkeys(cid for key in ranked_keys for cid in node_ids[key]))
 
     anchors: list[str] = []
@@ -409,6 +394,7 @@ def retrieve_graph(
     config: dict,
     *,
     query_vector: np.ndarray | None = None,
+    source_limit: int | None = None,
 ) -> RetrievalResult:
     cfg = config.get("graph_retriever", {})
     max_hops = int(cfg.get("max_hops", 3))
@@ -424,8 +410,9 @@ def retrieve_graph(
         logger.warning("Graph is empty — returning empty RetrievalResult.")
         return RetrievalResult(chunks=[], subgraph=[], routing_mode="graph")
 
-    q_emb = query_vector if query_vector is not None else getattr(embedder, "embed_query", embedder.embed_one)(query)
-    source_limit = multi_document_source_limit(query)
+    q_emb = query_vector if query_vector is not None else query_embedding(embedder, query)
+    if source_limit is None:
+        source_limit = multi_document_source_limit(query)
     chunk_sources: dict[str, str] = {}
     node_ids: dict[str, list[str]] = {}
     if source_limit:
@@ -459,10 +446,12 @@ def retrieve_graph(
     all_chunk_ids: dict[str, None] = {}
 
     def add_ids(chunk_ids) -> None:
+        if len(all_chunk_ids) >= max_chunks:
+            return
         for chunk_id in chunk_ids:
-            if len(all_chunk_ids) >= max_chunks:
-                break
             all_chunk_ids[chunk_id] = None
+            if len(all_chunk_ids) >= max_chunks:
+                return
 
     if source_limit:
         # One owned chunk per represented source first, from the stored
@@ -478,7 +467,7 @@ def retrieve_graph(
         # cannot exhaust max_chunks before another requested source.
         share = max(1, max_chunks // len(anchors))
         for node_key in anchors:
-            add_ids(_node_chunk_ids(graph, node_key, share))
+            add_ids(node_evidence_refs(graph, node_key, share))
 
     # Specific content and relationship evidence should not be crowded out by
     # broad topics whose source_ids may cover the entire corpus.
@@ -493,12 +482,7 @@ def retrieve_graph(
         if attrs.get("node_type") == "chunk_ref":
             add_ids([node_key])
         else:
-            add_ids(attrs.get("source_ids") or [])
-            # Persisted legacy graphs ground content using incoming chunk-ref
-            # leaves. They remain evidence even though BFS never traverses them.
-            for source, _, data in graph.in_edges(node_key, data=True):
-                if data.get("relation") == "EVIDENCE_OF" and graph.nodes[source].get("node_type") == "chunk_ref":
-                    add_ids([source])
+            add_ids(iter_evidence_refs(graph, node_key))
     if not added_relation_ids:
         for _, _, data in subgraph_edges:
             add_ids(data.get("source_chunk_ids") or [])

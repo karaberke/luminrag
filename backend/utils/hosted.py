@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import threading
 import time
 import uuid
@@ -12,6 +13,9 @@ from starlette.datastructures import MutableHeaders
 from starlette.responses import JSONResponse
 
 from backend.utils.environment import hosted_mode
+from backend.utils.uploads import (
+    HOSTED_MULTIPART_BATCH_BYTES, RESUMABLE_CHUNK_BYTES, _MULTIPART_OVERHEAD_BYTES, max_upload_batch_bytes,
+)
 
 JSON_BODY_LIMIT = 2 * 1024 * 1024
 # Match the portable bundle bound plus multipart framing. A single admission
@@ -20,6 +24,7 @@ IMPORT_BODY_LIMIT = 257 * 1024 * 1024
 PUBLIC_HEALTH_PATHS = frozenset({"/api/health", "/api/ready"})
 BODY_IDLE_SECONDS = 15.0
 BODY_TOTAL_SECONDS = 300.0
+UPLOAD_FILE_PATH = re.compile(r"/api/ingest/uploads/[0-9a-fA-F-]+/files/[0-9]+")
 REMEMBERED_WORKSPACES = 4096
 WORKSPACE_MEMORY_SECONDS = 3600
 
@@ -76,10 +81,13 @@ class HostedSecurityMiddleware:
         if not self.hosted or not api or scope.get("method") == "OPTIONS":
             await self.app(scope, receive, secure_send)
             return
+        method = scope.get("method")
+        upload_part = method == "PATCH" and UPLOAD_FILE_PATH.fullmatch(path) is not None
+        create_upload = method == "POST" and path == "/api/ingest/uploads"
         if path not in PUBLIC_HEALTH_PATHS:
             peer = (scope.get("client") or ("unknown", 0))[0]
             workspace = dict(scope.get("headers", ())).get(b"x-workspace-id", b"").decode("ascii", "ignore")[:36]
-            category = "upload" if path in {"/api/ingest", "/api/workspace/import"} else (
+            category = "upload" if create_upload or path in {"/api/ingest", "/api/workspace/import"} else (
                 "compute" if path in {"/api/query", "/api/graph/duplicates", "/api/graph/ops"} else "all"
             )
             # Rotating a capability cannot reset the socket peer's category budget.
@@ -97,14 +105,14 @@ class HostedSecurityMiddleware:
                 )(scope, receive, secure_send)
                 return
 
-        if scope.get("method") in {"GET", "HEAD"}:
+        if method in {"GET", "HEAD"}:
             await self.app(scope, receive, secure_send)
             return
         limit = IMPORT_BODY_LIMIT if path == "/api/workspace/import" else JSON_BODY_LIMIT
         if path == "/api/ingest":
-            from backend.utils.uploads import MAX_BATCH_FILES, _MULTIPART_OVERHEAD_BYTES, max_upload_bytes
-
-            limit = min(MAX_BATCH_FILES * max_upload_bytes(), 100 * 1024 * 1024) + _MULTIPART_OVERHEAD_BYTES
+            limit = min(max_upload_batch_bytes(), HOSTED_MULTIPART_BATCH_BYTES) + _MULTIPART_OVERHEAD_BYTES
+        elif upload_part:
+            limit = RESUMABLE_CHUNK_BYTES
         headers = dict(scope.get("headers", ()))
         try:
             declared = int(headers.get(b"content-length", b"0"))
@@ -118,8 +126,10 @@ class HostedSecurityMiddleware:
             return
 
         gate = None
-        if scope.get("method") == "POST":
-            gate = self.import_slots if path == "/api/workspace/import" else (self.upload_slots if path == "/api/ingest" else None)
+        if method == "POST" and path == "/api/workspace/import":
+            gate = self.import_slots
+        elif upload_part or (method == "POST" and path == "/api/ingest"):
+            gate = self.upload_slots
         if gate is not None and not gate.acquire(blocking=False):
             await JSONResponse(
                 {"detail": "The server is preparing another upload. Please retry shortly."},

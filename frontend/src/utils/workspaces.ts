@@ -1,6 +1,7 @@
 import { zipSync, strFromU8, strToU8 } from 'fflate'
 import { readBoundedArchive, type ArchiveLimits } from './archive'
 import { activeWorkspaceId, cacheAsset, cachePassages, confirmWorkspaceSelection, createWorkspace, db, hasPendingOriginals, initializeStorage, selectionNeedsRestore, selectWorkspace, withOriginalsLock, workspaceGeneration } from '../storage/db'
+import { readJournal } from '../storage/uploadJournal'
 import { ApiError, apiJson, apiRequest, registerHydrator } from './api'
 
 const hydration = new Map<string, Promise<void>>()
@@ -264,7 +265,12 @@ export async function exportWorkspace(): Promise<void> {
 }
 
 async function exportCommittedWorkspace(id: string): Promise<void> {
-  if (await hasPendingOriginals(id)) throw new Error('Wait for this knowledge base\'s upload to finish before exporting. If an upload was interrupted, reopen Upload and re-upload its files first.')
+  if (await hasPendingOriginals(id)) {
+    const action = await readJournal(id)
+      ? 'Use the upload controls to resume or cancel a paused transfer.'
+      : 'If the upload was interrupted before processing started, open Add materials and select its files again.'
+    throw new Error(`Wait for this knowledge base's upload to finish before exporting. ${action}`)
+  }
   await saveWorkspaceBundle(id)
   const record = await db.workspaces.get(id)
   if (!record?.bundle) throw new Error('There is no saved knowledge base to export.')

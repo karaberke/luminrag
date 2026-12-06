@@ -1,5 +1,6 @@
 import Dexie, { type EntityTable } from 'dexie'
 import type { Message } from '../types'
+import type { UploadJournal } from './uploadJournal'
 
 export interface WorkspaceRecord { id: string; name: string; bundle?: Blob; version: number; updatedAt: number; generation?: number }
 export interface RawFileRecord { id: string; workspaceId: string; name: string; source: string; blob: Blob }
@@ -7,6 +8,7 @@ export interface SettingRecord { id: string; value: unknown }
 export interface ChatRecord { workspaceId: string; messages: Message[] }
 interface PendingOriginals { workspaceId: string; generation: number; files: RawFileRecord[]; blockedSources?: string[] }
 const PENDING_ORIGINALS_PREFIX = 'pending-originals:'
+export const uploadJournalKey = (workspaceId: string) => `upload-transfer:${workspaceId}`
 
 export const db = new Dexie('luminrag') as Dexie & {
   workspaces: EntityTable<WorkspaceRecord, 'id'>
@@ -206,19 +208,28 @@ export async function hasPendingOriginals(workspaceId = activeId): Promise<boole
 }
 
 /** Keep an upload's originals separate from committed sources until its job succeeds. */
-export async function stageOriginals(files: File[], workspaceId = activeId): Promise<string> {
+export async function stageOriginals(files: File[], workspaceId = activeId, transfer?: Omit<UploadJournal, 'workspaceId' | 'generation' | 'originalsId'>): Promise<string> {
   const workspace = await db.workspaces.get(workspaceId)
   if (!workspace) throw new Error('This knowledge base is no longer available.')
   const generation = workspace.generation ?? 0
   const pending: PendingOriginals = { workspaceId, generation, files: await originalRecords(files, workspaceId) }
-  const id = `${PENDING_ORIGINALS_PREFIX}${workspaceId}:attempt:${crypto.randomUUID()}`
+  const suffix = transfer ? `transfer:${transfer.id}` : `attempt:${crypto.randomUUID()}`
+  const id = `${PENDING_ORIGINALS_PREFIX}${workspaceId}:${suffix}`
   await db.transaction('rw', db.settings, db.workspaces, async () => {
     const current = await db.workspaces.get(workspaceId)
     if (!current || (current.generation ?? 0) !== generation) throw new Error('The knowledge base changed during upload. Please try again.')
     if (await hasPendingOriginals(workspaceId)) throw new Error('This knowledge base already has an upload awaiting completion. Keep it open to finish processing before uploading more files.')
     await db.settings.put({ id, value: pending })
+    if (transfer) await db.settings.put({ id: uploadJournalKey(workspaceId), value: { ...transfer, workspaceId, generation, originalsId: id } })
   })
   return id
+}
+
+export async function readStagedOriginals(id: string): Promise<RawFileRecord[]> {
+  const record = await db.settings.get(id)
+  const pending = record?.value as PendingOriginals | undefined
+  if (!pending) throw new Error('The original files for this upload are no longer saved in this browser.')
+  return pending.files
 }
 
 export async function discardStagedOriginals(id: string): Promise<void> {
@@ -300,7 +311,8 @@ export async function clearWorkspaceData(id = activeId): Promise<void> {
     const workspace = await db.workspaces.get(id)
     await db.rawFiles.where('workspaceId').equals(id).delete()
     await db.chats.delete(id)
-    await db.settings.filter((record) => record.id.startsWith(`${PENDING_ORIGINALS_PREFIX}${id}:`)).delete()
+    await db.settings.where('id').startsWith(`${PENDING_ORIGINALS_PREFIX}${id}:`).delete()
+    await db.settings.delete(uploadJournalKey(id))
     await db.workspaces.update(id, { bundle: undefined, version: 0, updatedAt: Date.now(), generation: (workspace?.generation ?? 0) + 1 })
   })
   if (id === activeId) clearUrls()

@@ -27,6 +27,9 @@ from backend.utils.environment import hosted_mode
 
 MAX_UPLOAD_BYTES_ENV = "LUMINRAG_MAX_UPLOAD_BYTES"
 DEFAULT_MAX_UPLOAD_BYTES = 64 * 1024 * 1024
+RESUMABLE_CHUNK_BYTES = 4 * 1024 * 1024
+HOSTED_MULTIPART_BATCH_BYTES = 100 * 1024 * 1024
+HOSTED_MAX_FILE_BYTES = 128 * 1024 * 1024
 MAX_BATCH_FILES = 20
 COPY_CHUNK_BYTES = 1024 * 1024
 _MAX_FILENAME_CHARS = 180
@@ -94,7 +97,15 @@ def max_upload_bytes() -> int:
     except ValueError:
         return default
     value = value if value > 0 else default
-    return min(value, default) if hosted else value
+    return min(value, HOSTED_MAX_FILE_BYTES) if hosted else value
+
+
+def max_upload_batch_bytes() -> int:
+    per_file = max_upload_bytes()
+    capacity = MAX_BATCH_FILES * per_file
+    if hosted_mode():
+        return min(capacity, max(HOSTED_MULTIPART_BATCH_BYTES, per_file))
+    return capacity
 
 
 # ---------------------------------------------------------------------------
@@ -403,7 +414,7 @@ class UploadBodyLimitMiddleware:
 
             cap = MAX_BATCH_FILES * max_upload_bytes() + _MULTIPART_OVERHEAD_BYTES
             if hosted_mode():
-                cap = min(cap, 100 * 1024 * 1024 + _MULTIPART_OVERHEAD_BYTES)
+                cap = min(cap, HOSTED_MULTIPART_BATCH_BYTES + _MULTIPART_OVERHEAD_BYTES)
             raw = dict(scope.get("headers") or []).get(b"content-length")
             status, detail = None, None
             if raw is None:

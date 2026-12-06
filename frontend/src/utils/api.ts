@@ -4,7 +4,7 @@ import { catalogNeedsKey, llmHeaders, loadLlmSettings } from './settings'
 /**
  * Centralised backend access.
  *
- * Every request to the LuminRAG backend goes through `apiFetch` so that the
+ * Fetch and XHR upload requests share one transport so that the
  * base URL, workspace capability, provider credentials, cache hydration and
  * 401/403 handling live in one place. Provider OAuth uses its own public API.
  */
@@ -106,7 +106,7 @@ const LLM_ROUTES = new Set(['/api/query', '/api/ingest'])
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
 export function isLlmRoute(path: string): boolean {
   const route = path.split('?')[0]
-  return LLM_ROUTES.has(route)
+  return LLM_ROUTES.has(route) || /^\/api\/ingest\/uploads\/[0-9a-f-]{36}\/complete$/.test(route)
 }
 
 /** Subscribe to 401/403 responses from protected endpoints. Returns an unsubscribe function. */
@@ -144,6 +144,40 @@ export function assertSecureCredentialTransport(path: string): void {
 
 /** fetch() against the backend with cookie credentials. Resolves for any HTTP status. */
 export async function apiFetch(path: string, options: ApiFetchOptions = {}): Promise<Response> {
+  return sendApiRequest(path, options, (url, init) => fetch(url, init))
+}
+
+export function apiUploadPart(path: string, options: ApiFetchOptions & { body: Blob }, onProgress: (bytes: number) => void): Promise<Response> {
+  if (!/^\/api\/ingest\/uploads\/[0-9a-f-]{36}\/files\/\d+$/.test(path)) throw new Error('Invalid upload part URL.')
+  const { body } = options
+  return sendApiRequest(path, { ...options, method: 'PATCH' }, (url, init) => new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    const signal = init.signal
+    const abort = () => xhr.abort()
+    signal?.throwIfAborted()
+    xhr.upload.onprogress = event => onProgress(Math.min(event.loaded, body.size))
+    xhr.open('PATCH', url)
+    xhr.withCredentials = true
+    xhr.timeout = 300_000
+    new Headers(init.headers).forEach((value, name) => xhr.setRequestHeader(name, value))
+    xhr.onload = () => {
+      const headers = new Headers()
+      for (const line of xhr.getAllResponseHeaders().trim().split(/\r?\n/)) {
+        const colon = line.indexOf(':')
+        if (colon > 0) headers.append(line.slice(0, colon), line.slice(colon + 1).trim())
+      }
+      resolve(new Response(xhr.responseText || null, { status: xhr.status, statusText: xhr.statusText, headers }))
+    }
+    xhr.onabort = () => reject(new DOMException('Upload interrupted', 'AbortError'))
+    xhr.onerror = () => reject(new TypeError('Upload connection interrupted'))
+    xhr.ontimeout = () => reject(new TypeError('Upload request timed out'))
+    xhr.onloadend = () => signal?.removeEventListener('abort', abort)
+    signal?.addEventListener('abort', abort, { once: true })
+    xhr.send(body)
+  }))
+}
+
+async function sendApiRequest(path: string, options: ApiFetchOptions, send: (url: string, init: RequestInit) => Promise<Response>): Promise<Response> {
   const requestedWorkspace = options.workspaceId ?? activeWorkspaceId()
   const requestedGeneration = requestedWorkspace ? workspaceGeneration(requestedWorkspace) : undefined
   if (typeof indexedDB !== 'undefined') await Promise.all([initializeStorage(), loadLlmSettings()])
@@ -170,16 +204,19 @@ export async function apiFetch(path: string, options: ApiFetchOptions = {}): Pro
     if (init.signal?.aborted || workspaceGeneration(workspaceId) !== generation) throw new DOMException('Workspace changed', 'AbortError')
   }
   assertCurrent()
-  let res = await fetch(apiUrl(path), { ...init, headers: finalHeaders, credentials: 'include' })
+  const request = () => send(apiUrl(path), { ...init, headers: finalHeaders, credentials: 'include' })
+  let res = await request()
   if (res.status === 409 && !skipHydrate && hydrateWorkspace) {
     if ((await readApiError(res.clone())).workspaceNotLoaded) {
       assertCurrent()
       await hydrateWorkspace(workspaceId)
       assertCurrent()
-      res = await fetch(apiUrl(path), { ...init, headers: finalHeaders, credentials: 'include' })
+      res = await request()
     }
   }
-  const writesWorkspace = ['POST', 'PATCH', 'DELETE', 'PUT'].includes(init.method ?? '') && path.split('?')[0] !== '/api/graph/explore'
+  const route = path.split('?')[0]
+  const isUploadTransfer = route === '/api/ingest/uploads' || route.startsWith('/api/ingest/uploads/')
+  const writesWorkspace = ['POST', 'PATCH', 'DELETE', 'PUT'].includes(init.method ?? '') && route !== '/api/graph/explore' && !isUploadTransfer
   if (res.ok && writesWorkspace && !skipHydrate && typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('lumin-workspace-mutated', { detail: workspaceId }))
   }

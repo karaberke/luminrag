@@ -145,9 +145,36 @@
 .model-settings { border-block: 1px solid var(--line); padding-block: .15rem; }
 .model-settings summary { padding: .65rem 0; font-size: .9rem; }
 .model-fields { margin: .4rem 0 1rem; }
-.upload-dialog { padding: 0; width: min(32rem, calc(100% - 1.5rem)); }
-.upload-dialog h2 { font-size: 1.1rem; }
-.lumin-dropzone { background: var(--surface); border-color: var(--line); }
+.upload-dialog { width: min(32rem, calc(100% - 1.5rem)); }
+.lumin-dropzone { display: block; width: 100%; margin-top: 1rem; padding: 1.5rem .75rem; border: 1px dashed var(--muted-ink); border-radius: 8px; background: var(--surface); font-size: .95rem; }
+.lumin-dropzone[data-dragging="true"], .lumin-dropzone:focus-visible { border-color: var(--moss); outline: 2px solid var(--moss); }
+.lumin-dropzone small { display: block; margin-top: .35rem; color: var(--muted-ink); font-size: .8rem; }
+.upload-formats, .upload-files { font-size: .83rem; margin-block: .75rem; }
+.upload-formats { color: var(--muted-ink); }
+.upload-formats summary { cursor: pointer; }
+.upload-files { list-style: none; padding: 0; max-height: 30dvh; overflow: auto; }
+.upload-files li { display: flex; gap: .75rem; align-items: center; min-height: 2.5rem; border-block-end: 1px solid var(--line); }
+.upload-files li > span, .upload-activity-title span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.upload-files li > span { flex: 1; }
+.upload-files label, .upload-files button { flex: none; }
+.upload-files input { accent-color: var(--moss); }
+.upload-hint { margin-top: .8rem; }
+.upload-activity { background: var(--surface); color: var(--ink); border-block-end: 1px solid var(--line); font-size: .8rem; }
+.upload-activity-row, .upload-detail { max-width: 64rem; margin-inline: auto; padding-inline: var(--gutter); }
+.upload-activity-row { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem 1.25rem; padding-block: .4rem; }
+.upload-activity-title { flex: 2 1 13rem; min-width: 0; display: grid; }
+.upload-activity-title strong { font-weight: 600; }
+.upload-activity-title span, .upload-activity-progress span, .upload-detail { color: var(--muted-ink); }
+.upload-activity-progress { flex: 1 1 11rem; display: grid; gap: .12rem; font-variant-numeric: tabular-nums; }
+.upload-activity-progress progress { width: 100%; height: .35rem; border: 0; border-radius: 8px; overflow: hidden; background: var(--line); accent-color: var(--moss); }
+.upload-activity-progress progress::-webkit-progress-bar { background: var(--line); }
+.upload-activity-progress progress::-webkit-progress-value { background: var(--moss); }
+.upload-activity-progress progress::-moz-progress-bar { background: var(--moss); }
+.upload-controls { display: flex; flex-wrap: wrap; gap: .8rem; }
+.upload-controls button, .upload-files button { min-height: 2.25rem; text-decoration: underline; text-underline-offset: .17em; }
+.upload-controls button:disabled, .upload-dialog button:disabled { opacity: .55; }
+.upload-detail { overflow-wrap: anywhere; padding-bottom: .4rem; }
+.upload-detail[role="alert"] { color: var(--danger); }
 .connection-screen, .source-loading { position: fixed; inset: 0; z-index: 50; display: flex; flex-direction: column; gap: .75rem; justify-content: center; align-items: center; background: var(--paper); color: var(--ink); }
 .source-loading { z-index: 90; }
 :root:not([data-theme="dark"]) :is(.text-slate-400, .text-indigo-400) { color: var(--muted-ink); }

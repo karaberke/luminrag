@@ -7,6 +7,7 @@ temporary directory. The graph language provider is a deterministic fixture.
 """
 
 import argparse
+import asyncio
 import hashlib
 import json
 import os
@@ -75,11 +76,11 @@ def ingest(workspace, files, label):
         dest = staged_path(directory, i, path.name)
         shutil.copyfile(path, dest)
         staged.append(StagedFile(dest, path.name, path.name, source_identity(path.name)))
-    job = main._IngestJob(job_id=label)
+    job = main.IngestJob(job_id=label)
     model = workspace.embedder._model
     with patch.object(model, "embed", wraps=model.embed) as embed, patch.object(chunk_extractor, "structured", side_effect=classify) as provider:
         start, cpu = time.perf_counter(), cpu_seconds()
-        main._ingest(job, staged, current_epoch(), directory)
+        asyncio.run(main.IngestAttempt(job, staged, current_epoch(), directory).run_queued())
         elapsed, consumed = time.perf_counter() - start, cpu_seconds() - cpu
     if job.status != "done":
         raise RuntimeError(f"Ingest ended in {job.status!r}: {job.error}")

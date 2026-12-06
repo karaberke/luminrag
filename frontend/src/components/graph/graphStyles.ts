@@ -6,6 +6,14 @@ const fullLabel = (attrs: Record<string, unknown>) => String(attrs.name ?? attrs
 export const compactGraphLabel = (name: string) => name.length > 28 ? `${name.slice(0, 27)}…` : name
 const overviewLabel = (attrs: Record<string, unknown>) => compactGraphLabel(fullLabel(attrs))
 
+export const browseMapSettings = {
+  enableNodeDrag: false,
+  enableEdgeEvents: false,
+  inertiaDuration: 0,
+  zoomDuration: 0,
+  doubleClickZoomingDuration: 0,
+}
+
 export function graphOptions(dark: boolean, labelScale = 1): Partial<SigmaOptions> {
   const colors = graphPalette(dark)
   return {

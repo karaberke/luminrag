@@ -1,10 +1,10 @@
 import type Sigma from 'sigma'
 import type { Coordinates } from 'sigma/types'
-import type { GraphEdge, GraphNode } from '../../types'
+import type { GraphEdge } from '../../types'
 import { fitGraphBounds } from '../../utils/graphViewport'
-import type { ExplorerPage } from './useExplorerPage'
+import type { TopicExpansion, TopicNode } from './topicExpansion'
 
-interface BranchNode extends Coordinates, Pick<GraphNode, 'id' | 'name' | 'node_type'> {
+interface BranchNode extends Coordinates, TopicNode {
   radius: number
 }
 
@@ -95,7 +95,7 @@ class Occupancy {
 
 export class TopicBranches {
   scene: BranchScene = { nodes: new Map(), edges: new Map(), parents: new Set() }
-  private pages?: readonly ExplorerPage[]
+  private expansion?: TopicExpansion
   private occupancy = new Occupancy()
   private fittedBounds: ReturnType<Sigma['getCustomBBox']> = null
 
@@ -114,50 +114,46 @@ export class TopicBranches {
     this.fittedBounds = sigma.getCustomBBox()
   }
 
-  sync(sigma: Sigma, pages: readonly ExplorerPage[]) {
-    if (this.pages === pages) return this.scene
+  sync(sigma: Sigma, expansion: TopicExpansion) {
+    if (this.expansion === expansion) return this.scene
     const graph = sigma.getGraph()
     const nodes = new Map<string, BranchNode>()
     const parents = new Set<string>()
-    const edges = new Map<string, GraphEdge>()
-    const rootPosition = (node: GraphNode): BranchNode | undefined => {
+    const rootPosition = (node: TopicNode): BranchNode | undefined => {
       if (!graph.hasNode(node.id)) return
       const { x, y, size } = graph.getNodeAttributes(node.id)
       return { ...node, node_type: 'topic', x, y, radius: size }
     }
     const overControls = mapControls(sigma)
     let place: ReturnType<Occupancy['placement']> | undefined
-    for (const page of pages) {
-      const [parent, ...items] = page.nodes
-      if (!parent) continue
-      const anchor = nodes.get(parent.id) ?? rootPosition(parent)
-      // A refreshed workspace can lose a root while an older branch is still cached.
-      if (!anchor) continue
-      nodes.set(parent.id, anchor)
-      if (!this.scene.parents.has(parent.id)) {
+    for (const [id, { node, parent }] of expansion.nodes) {
+      let positioned = rootPosition(node)
+      if (!positioned) {
+        const anchor = parent && nodes.get(parent.id)
+        if (!parent || !anchor) continue
+        positioned = this.scene.nodes.get(id)
+        if (!positioned) {
+          place ??= this.occupancy.placement(sigma, this.scene.nodes.values(), overControls)
+          const point = place(anchor, parent.index, parent.siblings)
+          positioned = { ...node, ...point, radius: node.node_type === 'subtopic' ? 6 : 4.5 }
+        }
+      }
+      nodes.set(id, positioned)
+      if (!expansion.open.get(id)?.page) continue
+      parents.add(id)
+      if (!this.scene.parents.has(id)) {
         const { width, height } = sigma.getDimensions()
-        const { x, y } = sigma.graphToViewport(anchor, { cameraState: sigma.getCamera().getState() })
+        const { x, y } = sigma.graphToViewport(positioned, { cameraState: sigma.getCamera().getState() })
         if (x < 0 || x > width || y < 0 || y > height || overControls(x, y)) {
-          sigma.getCamera().setState(sigma.graphToFramedGraph(anchor))
+          sigma.getCamera().setState(sigma.graphToFramedGraph(positioned))
           place = undefined
         }
       }
-      parents.add(parent.id)
-      items.forEach((child, index) => {
-        if (nodes.has(child.id)) return
-        let node = this.scene.nodes.get(child.id) ?? rootPosition(child)
-        if (!node) {
-          place ??= this.occupancy.placement(sigma, this.scene.nodes.values(), overControls)
-          const point = place(anchor, index, items.length)
-          node = { ...child, ...point, radius: child.node_type === 'subtopic' ? 6 : 4.5 }
-        }
-        nodes.set(child.id, node)
-      })
-      for (const edge of page.edges) {
-        if (nodes.has(edge.source) && nodes.has(edge.target)) edges.set(edge.id, edge)
-      }
     }
-    this.pages = pages
+    // A refreshed map can lose a root while its earlier child page is still visible.
+    const edges = nodes.size === expansion.nodes.size ? expansion.edges :
+      new Map([...expansion.edges].filter(([, edge]) => nodes.has(edge.source) && nodes.has(edge.target)))
+    this.expansion = expansion
     this.scene = { nodes, edges, parents }
     return this.scene
   }

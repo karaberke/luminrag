@@ -4,7 +4,8 @@ import { liveQuery } from 'dexie'
 import type { EvidenceChunk, GraphChangedDetail, Message } from './types'
 import MessageBubble from './components/MessageBubble'
 import QueryInput from './components/QueryInput'
-import UploadModal from './components/UploadModal'
+import UploadModal, { type UploadCapabilities } from './components/UploadModal'
+import UploadActivity from './components/UploadActivity'
 import Modal from './components/Modal'
 import AccessGate from './components/AccessGate'
 import SettingsModal from './components/SettingsModal'
@@ -22,7 +23,7 @@ import {
 import { endSession, fetchAuthStatus, observeSessionStatus } from './utils/auth'
 import type { GraphTab } from './utils/graph'
 import { emptyAnswerGraph, reduceAnswerGraph } from './utils/answerGraph'
-import { activeWorkspaceId, clearWorkspaceData, db, hasCachedMaterials, invalidateWorkspaceCache, pendingIngestJobs, preloadSources, settleIngestOriginals, withOriginalsLock, workspaceGeneration } from './storage/db'
+import { activeWorkspaceId, clearWorkspaceData, db, hasCachedMaterials, hasPendingOriginals, initializeStorage, invalidateWorkspaceCache, pendingIngestJobs, preloadSources, settleIngestOriginals, withOriginalsLock, workspaceGeneration } from './storage/db'
 import { scheduleWorkspaceSave } from './utils/workspaces'
 import { finishOpenRouterConnection, getLlmSettings, loadLlmSettings } from './utils/settings'
 import { resetGraphHistory } from './components/graph/useGraphStore'
@@ -40,7 +41,7 @@ type AuthPhase = 'connecting' | 'locked' | 'error' | 'ready'
 interface IngestJobState {
   id: string
   stage: string
-  failed?: boolean
+  outcome?: 'failed' | 'ready'
 }
 
 const ingestJobKey = (workspaceId = activeWorkspaceId()) => `lumin-ingest-job:${workspaceId}`
@@ -65,6 +66,8 @@ export default function App() {
   const [messages, setMessages] = useState<Message[]>([])
   const [messagesLoadedFor, setMessagesLoadedFor] = useState<string | null>(null)
   const [hosted, setHosted] = useState(false)
+  const [uploadFeatures, setUploadFeatures] = useState<UploadCapabilities>({})
+  const [recoveredWorkspace, setRecoveredWorkspace] = useState<string | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [activeSource, setActiveSource] = useState<EvidenceChunk | null>(null)
   const [providerReady, setProviderReady] = useState(false)
@@ -105,24 +108,45 @@ export default function App() {
   const suggestionsLoadRef = useRef<AbortController | null>(null)
   const queryAbortRef = useRef<AbortController | null>(null)
   const observedIngestCommits = useRef(new Set<string>())
-  const canConnect = authPhase === 'ready' && (!hosted || providerReady)
+  const needsProvider = hosted && !providerReady && authPhase === 'ready'
+  const canConnect = authPhase === 'ready' && (!hosted || providerReady || recoveredWorkspace === activeWorkspaceId())
 
-  const resumeIngestJobs = useCallback(async (ownerWorkspace: string, failure?: IngestJobState) => {
+  useEffect(() => {
+    if (!needsProvider) return
+    let disposed = false
+    async function recoverPendingWork() {
+      try {
+        await initializeStorage()
+        const id = activeWorkspaceId()
+        const pending = await hasPendingOriginals(id)
+        if (!disposed && id === activeWorkspaceId()) {
+          setRecoveredWorkspace(pending || localStorage.getItem(ingestJobKey(id)) ? id : null)
+        }
+      } catch (error) {
+        if (!disposed) setStorageError(errorMessage(error))
+      }
+    }
+    void recoverPendingWork()
+    window.addEventListener('lumin-workspace-changed', recoverPendingWork)
+    return () => { disposed = true; window.removeEventListener('lumin-workspace-changed', recoverPendingWork) }
+  }, [needsProvider])
+
+  const resumeIngestJobs = useCallback(async (ownerWorkspace: string, outcome?: IngestJobState) => {
     const pending = await pendingIngestJobs(ownerWorkspace)
     const legacy = localStorage.getItem(ingestJobKey(ownerWorkspace))
     if (activeWorkspaceId() !== ownerWorkspace) return
     setIngestJob((current) => {
-      if (current && !current.failed && (pending.includes(current.id) || current.id === legacy)) return current
+      if (current && !current.outcome && (pending.includes(current.id) || current.id === legacy)) return current
       const next = pending[0] ?? legacy
       if (next) return { id: next, stage: 'Connecting…' }
-      return failure ?? (current?.failed ? current : null)
+      return outcome ?? (current?.outcome ? current : null)
     })
   }, [])
 
-  const finishIngestJob = useCallback(async (ownerWorkspace: string, jobId: string, failure?: IngestJobState) => {
+  const finishIngestJob = useCallback(async (ownerWorkspace: string, jobId: string, outcome?: IngestJobState) => {
     const key = ingestJobKey(ownerWorkspace)
     if (localStorage.getItem(key) === jobId) localStorage.removeItem(key)
-    await resumeIngestJobs(ownerWorkspace, failure)
+    await resumeIngestJobs(ownerWorkspace, outcome)
   }, [resumeIngestJobs])
 
   useEffect(() => {
@@ -240,7 +264,12 @@ export default function App() {
           signal: controller.signal,
           skipAuthCheck: true,
         })
-        if (res.ok) { const health = await res.json(); setHosted(Boolean(health.features?.hosted ?? health.hosted)) }
+        if (res.ok) {
+          const health = await res.json()
+          if (cancelled) return
+          setHosted(Boolean(health.features?.hosted ?? health.hosted))
+          setUploadFeatures(health.features ?? {})
+        }
         // An auth rejection also proves the server is up — never keep polling on 401/403
         awake = res.ok || res.status === 401 || res.status === 403
       } catch {
@@ -407,7 +436,7 @@ export default function App() {
     return () => subscription.unsubscribe()
   }, [workspaceId])
 
-  const pollingJobId = ingestJob && !ingestJob.failed ? ingestJob.id : null
+  const pollingJobId = ingestJob && !ingestJob.outcome ? ingestJob.id : null
   const notifyOtherTabs = useCallback((key: string, value: string) => {
     try { localStorage.setItem(key, value) }
     catch { setStorageError('The server saved this change. Reload other open tabs to see it there.') }
@@ -455,12 +484,13 @@ export default function App() {
           else if (originals === 'ambiguous') setStorageError('Overlapping uploads could not be matched to an exact original revision. Saved originals were kept. Re-upload those files one batch at a time to refresh their previews.')
           else if (job.result?.failed?.length) setStorageError(`Some files could not be processed: ${job.result.failed.join(', ')}. Their saved originals were kept. Re-upload those files to try again.`)
           scheduleWorkspaceSave(pollingWorkspaceId)
-          await finishIngestJob(pollingWorkspaceId, pollingJobId)
+          const stage = job.result?.failed?.length ? 'Processing finished.' : 'Materials ready to ask about.'
+          await finishIngestJob(pollingWorkspaceId, pollingJobId, { id: pollingJobId, stage, outcome: 'ready' })
         } else if (job.status === 'failed' || job.status === 'cancelled') {
           await settleIngestOriginals(pollingJobId, null, pollingWorkspaceId)
           if (!stillSelected()) return
           const reason = job.status === 'cancelled' ? 'Ingestion cancelled because the data was cleared.' : `Failed: ${job.error ?? 'unknown error'}`
-          await finishIngestJob(pollingWorkspaceId, pollingJobId, { id: pollingJobId, stage: reason, failed: true })
+          await finishIngestJob(pollingWorkspaceId, pollingJobId, { id: pollingJobId, stage: reason, outcome: 'failed' })
         } else {
           setIngestJob({ id: pollingJobId, stage: job.progress_stage || 'Processing…' })
           timer = setTimeout(poll, 3000)
@@ -481,13 +511,12 @@ export default function App() {
     }
   }, [pollingJobId, isReady, workspaceId, refreshCommittedIngest, finishIngestJob, notifyOtherTabs])
 
-  // Hide a failed-job notice after a few seconds
-  const ingestFailed = ingestJob?.failed ?? false
+  const finishedJob = ingestJob?.outcome ? ingestJob.id : null
   useEffect(() => {
-    if (!ingestFailed) return
+    if (!finishedJob) return
     const t = setTimeout(() => setIngestJob(null), 8000)
     return () => clearTimeout(t)
-  }, [ingestFailed])
+  }, [finishedJob])
 
   useEffect(() => {
     const handler = (e: StorageEvent) => {
@@ -510,7 +539,7 @@ export default function App() {
 
   const handleJobStarted = useCallback((jobId: string, ownerWorkspace = activeWorkspaceId()) => {
     localStorage.setItem(ingestJobKey(ownerWorkspace), jobId)
-    if (ownerWorkspace === activeWorkspaceId()) setIngestJob({ id: jobId, stage: 'Queued…' })
+    if (ownerWorkspace === activeWorkspaceId()) setIngestJob({ id: jobId, stage: 'Queued for processing…' })
   }, [])
 
   const closeUpload = useCallback(() => setUploadOpen(false), [])
@@ -544,7 +573,7 @@ export default function App() {
   }, [activeSource])
 
   const handleQuery = async (query: string) => {
-    if (!isReady) return
+    if (!isReady || needsProvider) return
     queryAbortRef.current?.abort()
     const controller = new AbortController()
     queryAbortRef.current = controller
@@ -640,13 +669,12 @@ export default function App() {
   }, [graphOpen])
   const graphOverlay = graphOpen && isReady && (narrowViewport || fullscreen)
   const answerIds = (answerGraph.selectedId && answerGraph.traces.get(answerGraph.selectedId)) || noHops
-  const needsProvider = hosted && !providerReady && authPhase === 'ready'
   const populated = hasMaterials || hasGraphNodes || suggestions.length > 0
   const composer = <QueryInput
     onSubmit={handleQuery}
     options={querySettings}
     onOptionsChange={setQuerySettings}
-    loading={loading || !isReady}
+    loading={loading || !isReady || needsProvider}
   />
 
   function renderReadingStart() {
@@ -688,7 +716,7 @@ export default function App() {
           readingSize={readingSize}
           onReadingSizeChange={setReadingSize}
           onSettings={() => setSettingsOpen(true)}
-          onAddMaterials={() => setUploadOpen(true)}
+          onAddMaterials={() => needsProvider ? setSettingsOpen(true) : setUploadOpen(true)}
           onToggleGraph={() => graphOpen ? closeGraph() : openGraph('full')}
           graphOpen={graphOpen}
           onClearConversation={clearChat}
@@ -698,7 +726,9 @@ export default function App() {
         {workspace.error && <div role="alert" className="workspace-notice">{workspace.error}<button onClick={workspace.retry}>Retry workspace restore</button></div>}
         {storageError && <div role="alert" className="workspace-notice">{storageError}<button onClick={() => setStorageError(null)}>Dismiss</button></div>}
         {graphError && <div role="alert" className="workspace-notice">Could not load the graph. {graphError}<button onClick={() => loadGraphSummary()}>Retry graph</button></div>}
-        {ingestJob && <div role={ingestJob.failed ? 'alert' : 'status'} className="workspace-notice">{ingestJob.stage}</div>}
+        {isReady && uploadFeatures.resumable_uploads && <UploadActivity key={workspaceId} workspaceId={workspaceId}
+          onJobStarted={handleJobStarted} onSettings={() => setSettingsOpen(true)} />}
+        {isReady && ingestJob && <div role={ingestJob.outcome === 'failed' ? 'alert' : 'status'} className="workspace-notice">{ingestJob.stage}</div>}
       </div>
 
       <div className={`reading-layout${activeSource ? ' reading-layout--source' : ''}`}>
@@ -733,10 +763,10 @@ export default function App() {
         </aside>}
       </div>
 
-      {uploadOpen && <UploadModal onClose={closeUpload} onJobStarted={handleJobStarted} />}
+      {isReady && uploadOpen && <UploadModal key={workspaceId} workspaceId={workspaceId} features={uploadFeatures} onClose={closeUpload} onJobStarted={handleJobStarted} />}
       {(authPhase === 'locked' || authPhase === 'error') && (
         <AccessGate statusError={authPhase === 'error' ? authError : null}
-          onRetryStatus={retryConnect} onAuthenticated={() => setAuthPhase('ready')} />
+          onRetryStatus={retryConnect} onAuthenticated={retryConnect} />
       )}
       {settingsOpen && <SettingsModal hosted={hosted} required={needsProvider} onClose={() => setSettingsOpen(false)} />}
       {activeSource && <Suspense fallback={<div role="status" className="source-loading">Opening source…</div>}>

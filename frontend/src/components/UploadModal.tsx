@@ -1,317 +1,141 @@
 import { useEffect, useRef, useState } from 'react'
 import Modal from './Modal'
-import { useTheme } from '../theme'
-import { ApiError, apiJson, errorMessage, isAbortError } from '../utils/api'
-import { activeWorkspaceId, bindOriginalsToJob, discardStagedOriginals, stageOriginals, withOriginalsLock } from '../storage/db'
+import { bindOriginalsToJob, discardStagedOriginals, stageOriginals, withOriginalsLock } from '../storage/db'
+import { apiJson, errorMessage } from '../utils/api'
+import { formatBytes } from '../utils/formatBytes'
+import { startUpload } from '../utils/uploadQueue'
 
-interface UploadModalProps {
+export interface UploadCapabilities {
+  resumable_uploads?: boolean
+  upload_chunk_bytes?: number
+  max_file_bytes?: number
+  max_batch_files?: number
+  max_batch_bytes?: number
+  accepted_extensions?: string[]
+}
+
+interface Props {
+  workspaceId: string
+  features: UploadCapabilities
   onClose: () => void
   onJobStarted: (jobId: string, workspaceId: string) => void
 }
 
-type UploadStage = 'idle' | 'uploading' | 'starting' | 'done' | 'error'
-
 interface FileEntry {
-  id: number
   file: File
   slides: boolean
 }
 
-const DEFAULT_ACCEPTED = '.pdf,.jpg,.jpeg,.png,.webp,.docx,.pptx,.xlsx,.html,.htm,.epub,.md,.markdown,.txt'
+const defaultExtensions = '.pdf,.jpg,.jpeg,.png,.webp,.docx,.pptx,.xlsx,.html,.htm,.epub,.md,.markdown,.txt'.split(',')
 
-let nextEntryId = 0
-
-const isPdf = (file: File) => file.name.toLowerCase().endsWith('.pdf')
-
-function describeUploadError(e: unknown): string {
-  if (!(e instanceof ApiError)) return errorMessage(e)
-  const detail = e.detail ? `: ${e.detail}` : ''
-  switch (e.status) {
-    case 413: return `Upload rejected — file too large${detail}`
-    case 415: return `Upload rejected — unsupported file type${detail}`
-    case 400:
-    case 422: return `Upload rejected${detail}`
-    default:  return `Upload failed (HTTP ${e.status})${detail}`
-  }
+async function uploadMultipart(entries: FileEntry[], workspaceId: string, signal: AbortSignal): Promise<string> {
+  return withOriginalsLock(workspaceId, async () => {
+    signal.throwIfAborted()
+    const staged = await stageOriginals(entries.map(({ file }) => file), workspaceId)
+    try {
+      const form = new FormData()
+      for (const { file } of entries) form.append('files', file, file.name)
+      form.append('slides', JSON.stringify(entries.filter(entry => entry.slides).map(entry => entry.file.name)))
+      const { job_id } = await apiJson<{ job_id: string }>('/api/ingest', { method: 'POST', body: form, signal, workspaceId })
+      await bindOriginalsToJob(staged, job_id)
+      return job_id
+    } catch (error) {
+      await discardStagedOriginals(staged)
+      throw error
+    }
+  }, true)
 }
 
-async function ingestDirect(entries: FileEntry[], signal: AbortSignal, workspaceId: string): Promise<string> {
-  const form = new FormData()
-  for (const { file } of entries) form.append('files', file, file.name)
-  form.append('slides', JSON.stringify(entries.filter((e) => e.slides).map((e) => e.file.name)))
-  const { job_id } = await apiJson<{ job_id: string }>('/api/ingest', { method: 'POST', body: form, signal, workspaceId })
-  return job_id
-}
-
-export default function UploadModal({ onClose, onJobStarted }: UploadModalProps) {
+export default function UploadModal({ workspaceId, features, onClose, onJobStarted }: Props) {
   const [entries, setEntries] = useState<FileEntry[]>([])
-  const [stage, setStage] = useState<UploadStage>('idle')
-  const [accepted, setAccepted] = useState(DEFAULT_ACCEPTED)
-  const [maxBytes, setMaxBytes] = useState(50 * 1024 * 1024)
+  const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [dragging, setDragging] = useState(false)
-  const inputRef = useRef<HTMLInputElement>(null)
-  const uploadAbortRef = useRef<AbortController | null>(null)
-  const lifetimeRef = useRef<AbortController | null>(null)
-  const { theme } = useTheme()
-  const isDark = theme === 'dark'
+  const input = useRef<HTMLInputElement>(null)
+  const submission = useRef<AbortController | null>(null)
+  const accepted = features.accepted_extensions?.length ? features.accepted_extensions : defaultExtensions
+  const maxFile = features.max_file_bytes ?? 50 * 1024 ** 2
+  const maxBatch = features.max_batch_bytes
 
-  const busy = stage === 'uploading' || stage === 'starting'
-  useEffect(() => {
-    const controller = new AbortController()
-    lifetimeRef.current = controller
-    apiJson<{ features?: { accepted_extensions?: string[]; max_file_bytes?: number } }>('/api/health', { signal: controller.signal }).then((health) => {
-      if (health.features?.accepted_extensions?.length) setAccepted(health.features.accepted_extensions.join(','))
-      if (health.features?.max_file_bytes) setMaxBytes(health.features.max_file_bytes)
-    }).catch(() => {})
-    return () => controller.abort()
-  }, [])
+  useEffect(() => () => submission.current?.abort(), [])
 
-  useEffect(() => {
-    if (stage !== 'done') return
-    const t = setTimeout(onClose, 1500)
-    return () => clearTimeout(t)
-  }, [stage, onClose])
-
-  const addFiles = (list: FileList | null) => {
+  function addFiles(list: FileList | null) {
     if (!list || busy) return
     const incoming = Array.from(list)
-    setEntries((prev) => {
-      const existing = new Set(prev.map((e) => e.file.name))
-      const added = incoming
-        .filter((f) => !existing.has(f.name))
-        .map((file) => ({ id: nextEntryId++, file, slides: false }))
-      return [...prev, ...added]
+    setError(null)
+    setEntries(current => {
+      const selected = new Map(current.map(entry => [entry.file.name, entry]))
+      for (const file of incoming) {
+        if (!selected.has(file.name)) selected.set(file.name, { file, slides: false })
+      }
+      return Array.from(selected.values())
     })
   }
 
-  const removeEntry = (id: number) => {
-    setEntries((prev) => prev.filter((e) => e.id !== id))
-  }
-
-  const toggleSlide = (id: number) => {
-    setEntries((prev) => prev.map((e) => (e.id === id ? { ...e, slides: !e.slides } : e)))
-  }
-
-  const handleUpload = async () => {
-    if (!entries.length || busy) return
+  async function submit() {
+    if (!entries.length || submission.current) return
     const controller = new AbortController()
-    uploadAbortRef.current = controller
-    const lifetime = lifetimeRef.current?.signal
-    const abort = () => controller.abort()
-    lifetime?.addEventListener('abort', abort)
+    submission.current = controller
+    setBusy(true)
     setError(null)
-    let stagedOriginals: string | null = null
-
     try {
-      const workspaceId = activeWorkspaceId()
-      const extensions = accepted.split(',')
-      const unsupported = entries.find(({ file }) => !extensions.some((extension) => file.name.toLowerCase().endsWith(extension)))
-      if (unsupported) throw new Error(`Unsupported file: ${unsupported.file.name}`)
-      if (entries.some(({ file }) => file.size > maxBytes)) throw new Error(`Files must be no larger than ${Math.round(maxBytes / 1024 / 1024)} MB.`)
-      setStage('uploading')
-      await withOriginalsLock(workspaceId, async () => {
-        if (controller.signal.aborted) return
-        stagedOriginals = await stageOriginals(entries.map(({ file }) => file), workspaceId)
-        if (controller.signal.aborted) {
-          await discardStagedOriginals(stagedOriginals)
-          stagedOriginals = null
-          return
-        }
-        setStage('starting')
-        const jobId = await ingestDirect(entries, controller.signal, workspaceId)
-        await bindOriginalsToJob(stagedOriginals, jobId)
-        stagedOriginals = null
-        onJobStarted(jobId, workspaceId)
-        setStage('done')
-      }, true)
-    } catch (e) {
-      if (stagedOriginals) await discardStagedOriginals(stagedOriginals).catch(() => {})
-      if (controller.signal.aborted || isAbortError(e)) return
-      setError(describeUploadError(e))
-      setStage('error')
+      if (features.max_batch_files && entries.length > features.max_batch_files) {
+        throw new Error(`Choose up to ${features.max_batch_files} files per batch.`)
+      }
+      let total = 0
+      for (const { file } of entries) {
+        if (!accepted.some(ext => file.name.toLowerCase().endsWith(ext))) throw new Error(`Unsupported file type for ${file.name}.`)
+        if (file.size === 0) throw new Error(`${file.name} is empty.`)
+        if (file.size > maxFile) throw new Error(`${file.name} exceeds the ${formatBytes(maxFile)} file limit.`)
+        total += file.size
+      }
+      if (maxBatch && total > maxBatch) throw new Error(`These files exceed the ${formatBytes(maxBatch)} batch limit. Remove a file and upload it separately.`)
+      if (features.resumable_uploads) {
+        await startUpload(workspaceId, entries, features.upload_chunk_bytes)
+      } else {
+        const job = await uploadMultipart(entries, workspaceId, controller.signal)
+        onJobStarted(job, workspaceId)
+      }
+      if (!controller.signal.aborted) onClose()
+    } catch (reason) {
+      if (!controller.signal.aborted) setError(errorMessage(reason))
     } finally {
-      lifetime?.removeEventListener('abort', abort)
-      if (uploadAbortRef.current === controller) uploadAbortRef.current = null
+      if (!controller.signal.aborted) setBusy(false)
+      submission.current = null
     }
   }
 
-  const handleCancel = () => {
-    if (stage === 'starting') return
-    if (stage === 'uploading') {
-      uploadAbortRef.current?.abort()
-      setStage('idle')
-      setError(null)
-      return
-    }
-    onClose()
-  }
-
-  const handleClose = () => {
-    if (stage === 'starting') return
-    uploadAbortRef.current?.abort()
-    onClose()
-  }
-
-  return (
-    <Modal labelledBy="upload-title" onClose={handleClose} className="upload-dialog">
-        <div className={`flex items-center justify-between px-5 py-4 border-b ${
-          isDark ? 'border-slate-800' : 'border-slate-100'
-        }`}>
-          <h2 id="upload-title" className={`text-sm font-semibold ${isDark ? 'text-white' : 'text-slate-900'}`}>
-            Add materials
-          </h2>
-          <button
-            onClick={handleClose}
-            disabled={stage === 'starting'}
-            className={`transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${isDark ? 'text-slate-500 hover:text-slate-300' : 'text-slate-400 hover:text-slate-600'}`}
-            aria-label="Close"
-          >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="w-4 h-4">
-              <path d="M18 6L6 18M6 6l12 12" strokeLinecap="round" />
-            </svg>
-          </button>
-        </div>
-
-        <div className="px-5 py-4 space-y-4">
-          {stage === 'done' ? (
-            <div className={`flex items-center gap-2 ${isDark ? 'text-green-400' : 'text-green-600'}`}>
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="w-5 h-5 shrink-0">
-                <path d="M22 11.08V12a10 10 0 11-5.93-9.14" strokeLinecap="round" />
-                <path d="M22 4L12 14.01l-3-3" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
-              <span className="text-sm font-medium">Upload complete — ingestion running in background</span>
-            </div>
-          ) : (
-            <>
-              <div
-                onDragOver={(e) => { e.preventDefault(); if (!busy) setDragging(true) }}
-                onDragLeave={() => setDragging(false)}
-                onDrop={(e) => { e.preventDefault(); setDragging(false); addFiles(e.dataTransfer.files) }}
-              >
-                <input
-                  ref={inputRef}
-                  type="file"
-                  multiple
-                  accept={accepted}
-                  className="hidden"
-                  disabled={busy}
-                  onChange={(e) => { addFiles(e.target.files); e.target.value = '' }}
-                />
-                <button
-                  type="button"
-                  aria-label="Choose files"
-                  disabled={busy}
-                  onClick={() => inputRef.current?.click()}
-                  className={`lumin-dropzone block w-full border-2 border-dashed rounded-xl p-6 text-center transition-colors ${
-                    busy
-                      ? `opacity-50 cursor-not-allowed ${isDark ? 'border-slate-700' : 'border-slate-300'}`
-                      : dragging
-                        ? 'cursor-pointer border-indigo-500 bg-indigo-500/5'
-                        : isDark
-                          ? 'cursor-pointer border-slate-700 hover:border-indigo-600'
-                          : 'cursor-pointer border-slate-300 hover:border-indigo-400 hover:bg-indigo-50/50'
-                  }`}
-                >
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5"
-                    className={`w-8 h-8 mx-auto mb-2 ${isDark ? 'text-slate-600' : 'text-slate-400'}`}>
-                    <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4M17 8l-5-5-5 5M12 3v12" strokeLinecap="round" strokeLinejoin="round" />
-                  </svg>
-                  <span className={`block text-sm font-medium mb-1 ${isDark ? 'text-slate-300' : 'text-slate-700'}`}>
-                    Drop files here or click to browse
-                  </span>
-                  <span className={`block text-xs ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
-                    {accepted.replace(/\./g, '').split(',').join(' · ').toUpperCase()} · {Math.round(maxBytes / 1024 / 1024)} MB per file
-                  </span>
-                </button>
-              </div>
-
-              {entries.length > 0 && (
-                <ul className="space-y-1.5 max-h-52 overflow-y-auto">
-                  {entries.map(({ id, file, slides }) => (
-                    <li key={id} className={`flex items-center gap-3 rounded-lg px-3 py-2 ${
-                      isDark ? 'bg-slate-800' : 'bg-slate-50 border border-slate-200'
-                    }`}>
-                      <span className={`text-xs flex-1 truncate ${isDark ? 'text-slate-300' : 'text-slate-700'}`}>
-                        {file.name}
-                      </span>
-                      {isPdf(file) && (
-                        <label className={`flex items-center gap-1.5 text-xs shrink-0 ${
-                          busy ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'
-                        } ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
-                          <input
-                            type="checkbox"
-                            className="accent-indigo-500"
-                            checked={slides}
-                            disabled={busy}
-                            onChange={() => toggleSlide(id)}
-                          />
-                          Slides
-                        </label>
-                      )}
-                      <button
-                        onClick={() => removeEntry(id)}
-                        disabled={busy}
-                        className={`transition-colors shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
-                          isDark ? 'text-slate-600 hover:text-slate-400' : 'text-slate-400 hover:text-slate-600'
-                        }`}
-                        aria-label={`Remove ${file.name}`}
-                      >
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="w-3.5 h-3.5">
-                          <path d="M18 6L6 18M6 6l12 12" strokeLinecap="round" />
-                        </svg>
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              )}
-
-              {stage === 'error' && error && (
-                <p role="alert" className={`text-xs rounded-lg px-3 py-2 border break-words ${
-                  isDark
-                    ? 'text-red-400 bg-red-950/40 border-red-800'
-                    : 'text-red-600 bg-red-50 border-red-300'
-                }`}>
-                  {error}
-                </p>
-              )}
-            </>
-          )}
-        </div>
-
-        <div className={`flex items-center justify-end gap-2 px-5 py-3 border-t ${
-          isDark ? 'border-slate-800 bg-slate-950/40' : 'border-slate-100 bg-slate-50/60'
-        }`}>
-          {stage === 'done' ? (
-            <button
-              onClick={onClose}
-              className="text-sm bg-indigo-600 hover:bg-indigo-600 text-white px-4 py-1.5 rounded-lg transition-colors"
-            >
-              Done
-            </button>
-          ) : (
-            <>
-              <button
-                onClick={handleCancel}
-                disabled={stage === 'starting'}
-                className={`text-xs px-3 py-1.5 rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
-                  isDark ? 'text-slate-500 hover:text-slate-300' : 'text-slate-500 hover:text-slate-700'
-                }`}
-              >
-                Cancel
-              </button>
-              <button
-                onClick={handleUpload}
-                disabled={!entries.length || busy}
-                className="text-sm bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 disabled:cursor-not-allowed text-white px-4 py-1.5 rounded-lg transition-colors flex items-center gap-2"
-              >
-                {busy && <div className="w-3.5 h-3.5 border border-white/30 border-t-white rounded-full animate-spin" />}
-                {stage === 'uploading' ? `Uploading ${entries.length} file${entries.length !== 1 ? 's' : ''}…`
-                  : stage === 'starting' ? 'Starting ingestion…' : 'Upload & Ingest'}
-              </button>
-            </>
-          )}
-        </div>
-    </Modal>
-  )
+  return <Modal labelledBy="upload-title" onClose={busy ? undefined : onClose} className="upload-dialog">
+    <div className="dialog-header"><h2 id="upload-title">Add materials</h2></div>
+    <div onDragOver={event => { event.preventDefault(); if (!busy) setDragging(true) }}
+      onDragLeave={() => setDragging(false)}
+      onDrop={event => { event.preventDefault(); setDragging(false); addFiles(event.dataTransfer.files) }}>
+      <input ref={input} type="file" accept={accepted.join(',')} multiple hidden disabled={busy}
+        onChange={event => { addFiles(event.target.files); event.target.value = '' }} />
+      <button className="lumin-dropzone" data-dragging={dragging} aria-label="Choose files" disabled={busy}
+        onClick={() => input.current?.click()}>
+        Drop files here or choose files
+        <small>{formatBytes(maxFile)} per file{maxBatch && ` · ${formatBytes(maxBatch)} per batch`}</small>
+      </button>
+    </div>
+    <details className="upload-formats"><summary>Supported file types</summary>{accepted.join(', ')}</details>
+    {entries.length > 0 && <ul className="upload-files" aria-label="Selected files">
+      {entries.map(({ file, slides }) => <li key={file.name}>
+        <span title={file.name}>{file.name}</span>
+        {file.name.toLowerCase().endsWith('.pdf') && <label><input type="checkbox" checked={slides} disabled={busy}
+          aria-label={`Treat ${file.name} as slides`}
+          onChange={() => setEntries(current => current.map(entry => entry.file === file ? { ...entry, slides: !entry.slides } : entry))} /> Slides</label>}
+        <button disabled={busy} aria-label={`Remove ${file.name}`}
+          onClick={() => { setEntries(current => current.filter(entry => entry.file !== file)); setError(null) }}>Remove</button>
+      </li>)}
+    </ul>}
+    {error && <p role="alert">{error}</p>}
+    {features.resumable_uploads && <p className="upload-hint">You can keep working during upload. Reopen this workspace to resume after closing the tab.</p>}
+    <div className="dialog-actions">
+      <button disabled={busy} onClick={onClose}>Cancel</button>
+      <button className="primary-action" disabled={busy || !entries.length} onClick={() => void submit()}>
+        {busy ? (features.resumable_uploads ? 'Saving files…' : 'Uploading…') : 'Upload & Ingest'}
+      </button>
+    </div>
+  </Modal>
 }

@@ -4,17 +4,17 @@ import { useSigma } from '@react-sigma/core'
 import { projection, type TopicBranches } from './topicBranches'
 import { compactGraphLabel } from './graphStyles'
 import { branchLabels } from './topicBranchLabels'
-import type { ExplorerPage } from './useExplorerPage'
+import type { TopicExpansion, TopicNode } from './topicExpansion'
 import './topicBranches.css'
 
 interface Props {
   layer: TopicBranches
-  pages: readonly ExplorerPage[]
+  expansion: TopicExpansion
   readingSize: number
-  onSelect: (id: string) => void
+  onSelect: (node: TopicNode) => void
 }
 
-export default function TopicBranchLayer({ layer, pages, readingSize, onSelect }: Props) {
+export default function TopicBranchLayer({ layer, expansion, readingSize, onSelect }: Props) {
   const sigma = useSigma()
   const world = useRef<SVGGElement>(null)
   const press = useRef<{ x: number; y: number } | null>(null)
@@ -32,13 +32,13 @@ export default function TopicBranchLayer({ layer, pages, readingSize, onSelect }
       if (wasHidden) sigma.refresh({ partialGraph: {} })
       wasHidden = false
       layer.initializeViewport(sigma)
-      setScene(layer.sync(sigma, pages))
+      setScene(layer.sync(sigma, expansion))
     }
     const observer = new ResizeObserver(resize)
     observer.observe(sigma.getContainer())
     resize()
     return () => observer.disconnect()
-  }, [sigma, layer, pages])
+  }, [sigma, layer, expansion])
 
   useLayoutEffect(() => {
     if (!scene.nodes.size || !world.current) return
@@ -81,14 +81,14 @@ export default function TopicBranchLayer({ layer, pages, readingSize, onSelect }
             role="button" aria-label={node.name} aria-expanded={root || node.node_type === 'subtopic' ? expanded : undefined}
             tabIndex={0}
             onKeyDown={event => {
-              if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(node.id) }
+              if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(node) }
             }}
             onPointerUp={event => {
               const start = press.current
               press.current = null
-              if (start && Math.hypot(event.clientX - start.x, event.clientY - start.y) < 8) onSelect(node.id)
+              if (start && Math.hypot(event.clientX - start.x, event.clientY - start.y) < 8) onSelect(node)
             }}
-            onClick={event => { if (!event.detail) onSelect(node.id) }}>
+            onClick={event => { if (!event.detail) onSelect(node) }}>
             <circle className="topic-branch-hit" r={13} />
             <g className={root ? 'topic-branch-root' : undefined}>
               {expanded && <circle className="topic-branch-ring" r={node.radius + 3} />}
