@@ -1,15 +1,19 @@
 import { useEffect, useMemo, useState } from 'react'
 import Modal from './Modal'
-import { connectOpenRouter, getLlmSettings, MODEL_DEFAULTS, PROVIDER_DETAILS, saveLlmSettings, type LlmProvider } from '../utils/settings'
-import { errorMessage } from '../utils/api'
-import { MODEL_PRESETS, openRouterModels, type ModelOption } from '../utils/modelCatalog'
+import { catalogNeedsKey, connectOpenRouter, getLlmSettings, MODEL_DEFAULTS, PROVIDER_DETAILS, saveLlmSettings, type LlmProvider } from '../utils/settings'
+import { ApiError, errorMessage } from '../utils/api'
+import { presetModels, providerModels, type ModelOption } from '../utils/modelCatalog'
 
 interface Props { onClose: () => void; hosted?: boolean; required?: boolean }
 
 const PROVIDERS: LlmProvider[] = ['openrouter', 'openai', 'anthropic', 'ollama_cloud', 'ollama']
 
+function catalogRequest(provider: LlmProvider, key: string) {
+  return { provider, key: catalogNeedsKey(provider) ? key.trim() : '' }
+}
+
 function modelLabel(model: ModelOption) {
-  const label = `${model.name} · ${model.id}`
+  const label = model.name === model.id ? model.id : `${model.name} · ${model.id}`
   const inputs = model.architecture?.input_modalities
   if (!inputs) return label
   return `${label} · ${inputs.includes('image') ? 'images' : 'text only'}`
@@ -22,28 +26,43 @@ export default function SettingsModal({ onClose, hosted = true, required = false
     if (hosted && saved.provider === 'ollama') return { provider: 'openrouter' as const, key: '', ...MODEL_DEFAULTS.openrouter }
     return saved
   })
-  const [models, setModels] = useState<ModelOption[]>([])
+  const [request, setRequest] = useState(() => catalogRequest(settings.provider, settings.key))
+  const [catalog, setCatalog] = useState<{ request: typeof request; models?: ModelOption[]; error?: string }>()
   const [modelSearch, setModelSearch] = useState('')
-  const [catalogStatus, setCatalogStatus] = useState<'loading' | 'ready' | 'unavailable'>('loading')
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const secure = window.isSecureContext || ['localhost', '127.0.0.1'].includes(window.location.hostname)
+  const needsKey = catalogNeedsKey(request.provider)
+  const canLoad = !needsKey || (secure && !!request.key)
   useEffect(() => {
-    if (!customize || settings.provider !== 'openrouter') return
-    let active = true
-    openRouterModels().then((result) => { if (active) { setModels(result); setCatalogStatus('ready') } })
-      .catch(() => { if (active) setCatalogStatus('unavailable') })
-    return () => { active = false }
-  }, [settings.provider, customize])
+    if (!customize || !canLoad) return
+    const controller = new AbortController()
+    providerModels(request.provider, request.key, controller.signal).then(
+      models => { if (!controller.signal.aborted) setCatalog({ request, models }) },
+      cause => {
+        if (controller.signal.aborted) return
+        const accessDenied = !!request.key && cause instanceof ApiError && cause.status === 403 && cause.detail === 'The provider denied access to its model list.'
+        setCatalog({ request, error: accessDenied
+          ? 'Your API key needs permission to list models. You can still choose a preset or enter a model ID.'
+          : 'Catalog unavailable. Use a preset or enter a model ID.' })
+      },
+    )
+    return () => controller.abort()
+  }, [request, customize, canLoad])
 
   const chooseProvider = (provider: LlmProvider) => {
     if (provider === settings.provider) return
-    setSettings({ provider, key: '', ...MODEL_DEFAULTS[provider] })
+    const saved = getLlmSettings()
+    const next = saved.provider === provider ? saved : { provider, key: '', ...MODEL_DEFAULTS[provider] }
+    setSettings(next)
+    setRequest(catalogRequest(provider, next.key))
     setModelSearch('')
     setError(null)
-    if (provider === 'openrouter') setCatalogStatus('loading')
   }
-  const options = settings.provider === 'openrouter' && models.length ? models : MODEL_PRESETS[settings.provider]
+  const currentCatalog = catalog?.request === request ? catalog : undefined
+  const liveModels = currentCatalog?.models
+  const presets = useMemo(() => presetModels(settings.provider), [settings.provider])
+  const options = liveModels ?? presets
   const matchingModels = useMemo(() => {
     const query = modelSearch.trim().toLowerCase()
     return query ? options.filter((model) => `${model.name} ${model.id}`.toLowerCase().includes(query)) : options
@@ -66,16 +85,20 @@ export default function SettingsModal({ onClose, hosted = true, required = false
     } catch (cause) { setError(errorMessage(cause)) }
     finally { setSaving(false) }
   }
-  const fastModel = options.find((candidate) => candidate.id === settings.fastModel)
+  const fastModel = liveModels?.find((candidate) => candidate.id === settings.fastModel) ?? presets.find((candidate) => candidate.id === settings.fastModel)
   const lacksVision = fastModel?.architecture?.input_modalities && !fastModel.architecture.input_modalities.includes('image')
   const lacksStructuredOutput = fastModel?.supported_parameters && !fastModel.supported_parameters.some((value) => value === 'structured_outputs' || value === 'response_format')
 
   const provider = PROVIDER_DETAILS[settings.provider]
-  const catalogDescription = settings.provider === 'openrouter' ? {
-    loading: 'Loading the catalog. Presets are available.',
-    unavailable: 'Catalog unavailable. Use a preset or enter a model ID.',
-    ready: `${options.length} text models in the live catalog.`,
-  }[catalogStatus] : `${options.length} presets.`
+  let catalogDescription = 'Loading the catalog. Presets are available.'
+  if (!canLoad) catalogDescription = 'Use a preset or enter your API key to load available models.'
+  else if (currentCatalog?.error) catalogDescription = currentCatalog.error
+  else if (liveModels) {
+    const noun = liveModels.length === 1 ? 'model' : 'models'
+    catalogDescription = settings.provider === 'ollama'
+      ? `${liveModels.length} installed chat ${noun} on this Ollama server.`
+      : `${liveModels.length} text ${noun} in the live catalog.`
+  }
   return <Modal onClose={onClose} labelledBy="settings-title" className="settings-dialog">
     <header className="dialog-header">
       <h2 id="settings-title">{required ? 'Connect AI' : 'AI settings'}</h2>
@@ -94,7 +117,10 @@ export default function SettingsModal({ onClose, hosted = true, required = false
       {settings.provider !== 'ollama' && <>
         <label>{settings.provider === 'openrouter' ? 'Or enter an OpenRouter API key' : `${provider.name} API key`}
           <input type="password" disabled={!secure} autoComplete="off" spellCheck={false} value={settings.key}
-            onChange={event => setSettings({ ...settings, key: event.target.value })} />
+            onChange={event => {
+              setSettings({ ...settings, key: event.target.value })
+              if (request.key) setRequest(catalogRequest(settings.provider, ''))
+            }} />
         </label>
         <p>Your key stays in this tab’s memory. Reconnect after refreshing. Your provider receives the context it needs and bills your account.</p>
       </>}
@@ -106,6 +132,9 @@ export default function SettingsModal({ onClose, hosted = true, required = false
           <label>Search models<input type="search" placeholder="Name or model ID" value={modelSearch} onChange={event => setModelSearch(event.target.value)} /></label>
           <p role="status">{catalogDescription}
             {matchingModels.length > 80 && ' Showing the first 80 matches.'}</p>
+          {(!canLoad || currentCatalog?.error) && <button type="button" className="secondary-action"
+            disabled={needsKey && (!secure || !settings.key.trim())}
+            onClick={() => setRequest(catalogRequest(settings.provider, settings.key))}>Load models</button>}
           {(['fastModel', 'smartModel'] as const).map(field => {
             const name = field === 'fastModel' ? 'Fast' : 'Smart'
             return <fieldset key={field}>

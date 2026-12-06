@@ -1,3 +1,5 @@
+# Fast and smart defaults come from frontend/src/utils/modelDefaults.json.
+# Set a provider-specific model (e.g. ollama_model) in a section to override it.
 whisper:
   model_size: small        # tiny | base | small | medium | large
   device: cpu
@@ -5,15 +7,7 @@ whisper:
 
 captioning:
   provider: ollama         # ollama | anthropic
-  # Ollama vision model options (already pulled: qwen2.5vl:7b):
-  #   ollama pull qwen2.5vl:7b         (no dash — Ollama registry name)
-  #   ollama pull llama3.2-vision:11b
-  ollama_model: qwen2.5vl:7b
   ollama_base_url: http://localhost:11434
-
-  # Anthropic settings (active when provider: anthropic)
-  # Reads ANTHROPIC_API_KEY from environment automatically
-  anthropic_model: claude-haiku-5-5
 
   max_tokens: 150
 
@@ -46,9 +40,7 @@ graph_retriever:
 query_router:
   use_llm_fallback: true        # false = heuristics only (faster, less accurate)
   llm_provider: ollama          # ollama | anthropic
-  llm_ollama_model: qwen2.5:7b
   llm_ollama_base_url: http://localhost:11434
-  llm_anthropic_model: claude-haiku-5-5
   llm_max_tokens: 50
 
 generator:
@@ -56,26 +48,20 @@ generator:
   # schema/tool support explicitly, set structured_mode: native | tools | json.
   # structured_mode: md_json
   provider: ollama             # ollama | anthropic
-  ollama_model: qwen2.5:7b
   ollama_base_url: http://localhost:11434
-  anthropic_model: claude-sonnet-5-5
   max_tokens: 4096
   max_context_chars: 4000     # chars of retrieved context fed into the generation prompt
   multi_document_max_context_chars: 12000  # same, for explicit multi-document comparisons/summaries
 
 multi_hop_reasoner:
   provider: ollama             # ollama | anthropic
-  ollama_model: qwen2.5:7b
   ollama_base_url: http://localhost:11434
-  anthropic_model: claude-haiku-5-5
   max_tokens: 256
   max_sub_questions: 4        # max number of sub-questions to decompose into
 
 self_rag:
   provider: ollama             # ollama | anthropic
-  ollama_model: qwen2.5:7b
   ollama_base_url: http://localhost:11434
-  anthropic_model: claude-haiku-5-5
   max_tokens: 256
   max_context_chars: 4000      # retrieval reflection budget (answer reflection uses the generator budget)
 
@@ -121,35 +107,27 @@ graph_extraction:
 
 topic_extractor:
   provider: ollama                # ollama | anthropic
-  ollama_model: qwen2.5:7b
   ollama_base_url: http://localhost:11434
-  anthropic_model: claude-haiku-5-5
   max_tokens: 512
   merge_threshold: 0.85              # cosine cutoff for synonym-swap with existing topic names
 
 subtopic_extractor:
   provider: ollama
-  ollama_model: qwen2.5:7b
   ollama_base_url: http://localhost:11434
-  anthropic_model: claude-haiku-5-5
   max_tokens: 512
   merge_threshold: 0.82
   max_workers: 4          # parallel LLM calls; set OLLAMA_NUM_PARALLEL to the same value
 
 content_synthesizer:
   provider: ollama
-  ollama_model: qwen2.5:7b
   ollama_base_url: http://localhost:11434
-  anthropic_model: claude-haiku-5-5
   max_tokens: 2000
   merge_threshold: 0.88              # cosine cutoff for synonym-swap on content titles
   # max_per_chunk: omitted → dynamic based on chunk length (3/5/7/10). Set an int to override.
 
 semantic_linker:
   provider: ollama
-  ollama_model: qwen2.5:7b
   ollama_base_url: http://localhost:11434
-  anthropic_model: claude-haiku-5-5
   max_tokens: 2048                    # structured decisions include grounding passage IDs
   sim_lo: 0.55                       # related-but-not-duplicate lower bound
   sim_hi: 0.90                       # upper bound (higher = suspected duplicate)

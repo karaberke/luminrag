@@ -1,5 +1,5 @@
 import { activeWorkspaceId, cachedAssetUrl, initializeStorage, workspaceGeneration } from '../storage/db'
-import { llmHeaders, loadLlmSettings } from './settings'
+import { catalogNeedsKey, llmHeaders, loadLlmSettings } from './settings'
 
 /**
  * Centralised backend access.
@@ -150,7 +150,11 @@ export async function apiFetch(path: string, options: ApiFetchOptions = {}): Pro
   const { json, skipAuthCheck = false, skipHydrate = false, workspaceId = requestedWorkspace || activeWorkspaceId(), headers, ...init } = options
   const finalHeaders = new Headers(headers)
   if (workspaceId) finalHeaders.set('X-Workspace-Id', workspaceId)
-  for (const name of ['X-LLM-Provider', 'X-LLM-Key', 'X-LLM-Model-Fast', 'X-LLM-Model-Smart']) finalHeaders.delete(name)
+  // Catalog requests use only the explicitly selected provider and its draft key.
+  if (path !== '/api/llm/models') finalHeaders.delete('X-LLM-Provider')
+  if (!catalogNeedsKey(finalHeaders.get('X-LLM-Provider'))) finalHeaders.delete('X-LLM-Key')
+  finalHeaders.delete('X-LLM-Model-Fast')
+  finalHeaders.delete('X-LLM-Model-Smart')
   if (isLlmRoute(path)) for (const [key, value] of Object.entries(llmHeaders())) finalHeaders.set(key, value)
   const sessionLogin = path.split('?')[0] === '/api/auth/session' && init.method?.toUpperCase() === 'POST'
   if (finalHeaders.has('X-LLM-Key') || sessionLogin) {

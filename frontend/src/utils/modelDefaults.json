@@ -1,0 +1,7 @@
+{
+  "openrouter": { "fastModel": "anthropic/claude-haiku-5.5", "smartModel": "anthropic/claude-sonnet-5.5" },
+  "anthropic": { "fastModel": "claude-haiku-5-5", "smartModel": "claude-sonnet-5-5" },
+  "openai": { "fastModel": "gpt-6-luna", "smartModel": "gpt-6.2-sol" },
+  "ollama_cloud": { "fastModel": "deepseek-v4.1-flash:1017", "smartModel": "glm-5.4" },
+  "ollama": { "fastModel": "gemma4:e2b", "smartModel": "gemma4:e4b" }
+}

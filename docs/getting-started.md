@@ -55,6 +55,8 @@ Use `-SelfHosted` for persistent local mode, or `-BackendPort 8010 -FrontendPort
 
 For a persistent self-hosted server, omit LUMIN_HOSTED. Local loopback access is allowed; remote access requires LUMINRAG_API_TOKEN. The backend can use .env and config/llm.yaml, or credentials supplied through the UI. Local Ollama is available only in private self-hosted mode. Ollama Cloud is available in both modes using a visitor's key in AI settings; it needs no local installation or additional server configuration. The local .env is ignored by Git and Docker.
 
+For local Ollama, install the two recommended vision models on the Ollama server with `ollama pull gemma4:e2b` and `ollama pull gemma4:e4b`. To use models you already have, open **AI settings → Customize models** and choose from the installed list.
+
 ### Self-hosted Docker with audio/video
 
 ```powershell

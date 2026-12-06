@@ -1,21 +1,16 @@
 import { db, initializeStorage } from '../storage/db'
+import modelDefaults from './modelDefaults.json'
 
 export type LlmProvider = 'openrouter' | 'anthropic' | 'openai' | 'ollama_cloud' | 'ollama'
 export interface LlmSettings { provider: LlmProvider; key: string; fastModel: string; smartModel: string }
 export const PROVIDER_DETAILS: Record<LlmProvider, { name: string; modelsUrl: string }> = {
   openrouter: { name: 'OpenRouter', modelsUrl: 'https://openrouter.ai/models' },
-  anthropic: { name: 'Anthropic', modelsUrl: 'https://platform.claude.com/docs/en/about-claude/models/overview' },
+  anthropic: { name: 'Anthropic', modelsUrl: 'https://platform.claude.com/docs/en/models/overview' },
   openai: { name: 'OpenAI', modelsUrl: 'https://developers.openai.com/api/docs/models' },
   ollama_cloud: { name: 'Ollama Cloud', modelsUrl: 'https://docs.ollama.com/cloud' },
   ollama: { name: 'Ollama', modelsUrl: 'https://ollama.com/library' },
 }
-export const MODEL_DEFAULTS = {
-  openrouter: { fastModel: 'anthropic/claude-haiku-4.5', smartModel: 'anthropic/claude-sonnet-4.6' },
-  anthropic: { fastModel: 'claude-haiku-5-5', smartModel: 'claude-sonnet-5-5' },
-  openai: { fastModel: 'gpt-5.4-mini', smartModel: 'gpt-5.4' },
-  ollama_cloud: { fastModel: 'gemma4:31b', smartModel: 'gpt-oss:120b' },
-  ollama: { fastModel: 'llama3.2', smartModel: 'llama3.2' },
-}
+export const MODEL_DEFAULTS = modelDefaults satisfies Record<LlmProvider, Pick<LlmSettings, 'fastModel' | 'smartModel'>>
 let current: LlmSettings = { provider: 'openrouter', key: '', ...MODEL_DEFAULTS.openrouter }
 let loaded: Promise<void> | undefined
 function modelPreferences(value: unknown): Omit<LlmSettings, 'key'> {
@@ -56,6 +51,10 @@ export function llmHeaders(): Record<string, string> {
     'X-LLM-Model-Fast': current.fastModel, 'X-LLM-Model-Smart': current.smartModel }
 }
 
+export function catalogNeedsKey(provider: string | null) {
+  return provider === 'anthropic' || provider === 'openai'
+}
+
 const PKCE_KEY = 'lumin-openrouter-pkce'
 const base64url = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 export async function connectOpenRouter(): Promise<void> {
@@ -94,6 +93,8 @@ async function exchangeOpenRouterCode(): Promise<boolean> {
   if (!response.ok) throw new Error('OpenRouter could not complete the connection. Try again.')
   const data = await response.json() as { key?: string }
   if (!data.key) throw new Error('OpenRouter did not return an API key.')
-  await saveLlmSettings({ provider: 'openrouter', key: data.key, ...MODEL_DEFAULTS.openrouter })
+  await loadLlmSettings()
+  const { fastModel, smartModel } = current.provider === 'openrouter' ? current : MODEL_DEFAULTS.openrouter
+  await saveLlmSettings({ provider: 'openrouter', key: data.key, fastModel, smartModel })
   return true
 }

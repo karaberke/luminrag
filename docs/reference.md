@@ -77,9 +77,15 @@ the same node embeddings. Publication of passages, graph and vectors remains
 atomic; no unfinished graph is presented as complete. Processing time depends
 on document size, CPU availability, provider latency and server queueing.
 
-New Anthropic selections default to `claude-haiku-5-5` for extraction and
-`claude-sonnet-5-5` for answers. Saved model preferences remain editable; no
-visitor credential is stored with them.
+### Model discovery and updates
+
+Open **AI settings → Customize models** to refresh the provider list. Anthropic and OpenAI list the models accessible to the supplied key. OpenRouter and Ollama Cloud publish public catalogs. Local Ollama lists chat models installed on the configured server. OpenRouter catalog results can be reused for five minutes. Saved model IDs and private configuration overrides take precedence over the bundled recommendations.
+
+Fast models handle routing, extraction and verification. Smart models generate answers. Both the web app and server read the [recommended model IDs](../frontend/src/utils/modelDefaults.json).
+
+The [model check](../.github/workflows/model-catalog.yml) runs on Mondays at 09:23 UTC and supports manual dispatch. Run it locally with `python3 scripts/check_model_catalog.py`. It checks published IDs, looks for newer versions in the same model family and tier, and verifies that the recommended local Ollama tags are available to pull. A failed run identifies a change to review or a catalog it could not read.
+
+To promote a new default, confirm its price or local memory requirements, image input, structured output, and behavior with short token budgets. Update the shared recommendations, adjust offline presets and provider request options as needed, and rerun the check. Review brand-new model families separately because their names do not identify which existing tier they should replace.
 
 Hosted requests carry `X-Workspace-Id` (canonical random UUID4). Provider operations additionally use `X-LLM-Provider`, `X-LLM-Key`, `X-LLM-Model-Fast` and `X-LLM-Model-Smart`. The UUID is a secret capability, so keep it out of URLs and logs. There is no application login in v1.
 
@@ -95,6 +101,7 @@ absent, and no shared Cloud key belongs in the deployment environment.
 See [Ollama's compatibility documentation](https://docs.ollama.com/api/openai-compatibility)
 and [Cloud structured-output limitation](https://docs.ollama.com/capabilities/structured-outputs).
 
+- `GET /api/llm/models` returns the selected provider’s model IDs and available capability metadata. Pass `X-LLM-Provider` and, for Anthropic or OpenAI, `X-LLM-Key`. Hosted callers also supply `X-Workspace-Id`. OpenRouter uses its public catalog directly.
 - `GET /api/health`, `GET /api/ready`: public capabilities/readiness.
 - `POST /api/query` returns all retrieved passages in `evidence`. Its `cited_chunk_ids` lists the passages cited in the answer that were included in the model context.
 - `GET /api/workspace/status` reports `loaded` and `version`. Self-hosted servers also report `workspace_id`, which is null until a browser first backs up or imports the workspace.

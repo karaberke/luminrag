@@ -36,6 +36,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from backend.db.document_store import DocumentStore
+from backend.llm import configured_model, ollama_base_url
+from backend.model_catalog import MODEL_CATALOG_PATH, list_models
 from backend.publication import RevisionUnavailable, WorkspacePublisher
 from backend.utils.associations import AssociationSupport
 from backend.utils.auth import (
@@ -201,34 +203,16 @@ def _warm_ollama(config: dict) -> None:
     the first real user query. Skipped silently if provider is not ollama or
     if Ollama is unreachable.
     """
-    ollama_sections = [
-        config.get("generator", {}),
-        config.get("query_router", {}),
-        config.get("self_rag", {}),
-        config.get("multi_hop_reasoner", {}),
-    ]
-    ollama_models = {
-        s.get("ollama_model") or s.get("llm_ollama_model")
-        for s in ollama_sections
-        if (s.get("provider") == "ollama" or s.get("llm_provider") == "ollama")
-    }
-    ollama_models.discard(None)
-
-    if not ollama_models:
-        return  # no section uses ollama
+    models_by_server = set()
+    for name in ("generator", "query_router", "self_rag", "multi_hop_reasoner"):
+        section = config.get(name) or {}
+        if section.get("provider", section.get("llm_provider")) == "ollama":
+            model = configured_model("ollama", section, smart=name == "generator")
+            models_by_server.add((ollama_base_url(section), model))
 
     import httpx
-    # Use the base URL from the first ollama section found
-    base_url = next(
-        (
-            s.get("ollama_base_url") or s.get("llm_ollama_base_url", "http://localhost:11434")
-            for s in ollama_sections
-            if (s.get("provider") == "ollama" or s.get("llm_provider") == "ollama")
-        ),
-        "http://localhost:11434",
-    )
 
-    for model in ollama_models:
+    for base_url, model in models_by_server:
         try:
             logger.info(f"Warming up Ollama model '{model}'…")
             httpx.post(
@@ -401,7 +385,7 @@ class _StorageAvailabilityMiddleware:
     async def __call__(self, scope, receive, send):
         path = scope.get("path", "")
         data_route = (path == "/api" or path.startswith("/api/")) and path not in {
-            "/api/health", "/api/ready", "/api/auth/status", "/api/auth/session"
+            "/api/health", "/api/ready", "/api/auth/status", "/api/auth/session", MODEL_CATALOG_PATH,
         }
         if scope["type"] == "http" and state.storage_error and (
             data_route or path.startswith("/static/illustrations")
@@ -450,16 +434,17 @@ class _WorkspaceMiddleware:
                     raise HTTPException(404, "Not available on the hosted service.")
                 if path.startswith("/api/") and path not in {"/api/health", "/api/ready", "/api/auth/status"}:
                     identifier = workspace_id(req.headers.get("X-Workspace-Id"))
-                    if _workspace_manager is None:
-                        raise HTTPException(503, "Server is starting. Please retry shortly.")
-                    ws = _workspace_manager.acquire(identifier)
-                    if ws is None and path not in {"/api/workspace/status", "/api/workspace/import"}:
-                        response = JSONResponse({"code": "workspace_not_loaded", "detail": "Restore this knowledge base from your browser."}, status_code=409)
-                        await response(scope, receive, send)
-                        return
-                    if ws:
-                        workspace_token = current_workspace.set(ws)
-                        scope.setdefault("state", {})["workspace_selected"] = True
+                    if path != MODEL_CATALOG_PATH:
+                        if _workspace_manager is None:
+                            raise HTTPException(503, "Server is starting. Please retry shortly.")
+                        ws = _workspace_manager.acquire(identifier)
+                        if ws is None and path not in {"/api/workspace/status", "/api/workspace/import"}:
+                            response = JSONResponse({"code": "workspace_not_loaded", "detail": "Restore this knowledge base from your browser."}, status_code=409)
+                            await response(scope, receive, send)
+                            return
+                        if ws:
+                            workspace_token = current_workspace.set(ws)
+                            scope.setdefault("state", {})["workspace_selected"] = True
                     scope.setdefault("state", {})["hosted_workspace_authorized"] = True
             # Keys are read only for operations that call a provider. Browser
             # backup, graph editing and cache hydration need no LLM credentials.
@@ -1613,6 +1598,12 @@ def health() -> dict[str, Any]:
     from backend.utils.uploads import SUPPORTED_EXT
     extensions = sorted(SUPPORTED_EXT - (VIDEO_EXT | AUDIO_EXT) if hosted_mode() else SUPPORTED_EXT)
     return {"status": "ok", "features": {"hosted": hosted_mode(), "file_types": extensions, "accepted_extensions": extensions, "max_file_bytes": max_upload_bytes(), "query_modes": ["fast", "thorough"]}}
+
+
+@app.get(MODEL_CATALOG_PATH)
+async def model_catalog(request: Request, response: Response) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    return await list_models(request, state.config)
 
 
 @app.get("/api/workspace/status")

@@ -2,7 +2,7 @@
 Shared captioner interface used by all ingestion modules.
 
 Providers:
-  - OllamaCaptioner  — local vision model via Ollama (e.g. llama3.2-vision). Fully offline.
+  - OllamaCaptioner  — local vision model via Ollama (e.g. gemma4:e2b). Fully offline.
   - AnthropicCaptioner — Claude via the Anthropic API. Uses request credentials, or local environment keys when self hosted.
 
 Switch provider with one line in config/llm.yaml:

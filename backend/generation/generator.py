@@ -176,7 +176,7 @@ def generate(
     Returns:
         GenerationResult with answer, routing_mode, reflection, evidence_chunk_ids.
     """
-    cfg = {"max_tokens": DEFAULT_GENERATION_MAX_TOKENS, **config.get("generator", {})}
+    cfg = {"model_role": "smart", "max_tokens": DEFAULT_GENERATION_MAX_TOKENS, **config.get("generator", {})}
     max_chars = generation_context_chars(question, config)
 
     context = prepare_context(retrieval_result, max_chars, question=question)

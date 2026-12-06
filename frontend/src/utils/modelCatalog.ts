@@ -1,4 +1,5 @@
-import { MODEL_DEFAULTS, type LlmProvider } from './settings'
+import { apiJson } from './api'
+import { catalogNeedsKey, MODEL_DEFAULTS, type LlmProvider } from './settings'
 
 export interface ModelOption {
   id: string
@@ -7,34 +8,53 @@ export interface ModelOption {
   supported_parameters?: string[]
 }
 
-const option = (id: string, name: string, vision?: boolean): ModelOption => ({
+const option = (id: string, name: string, vision: boolean): ModelOption => ({
   id, name,
-  ...(vision === undefined ? {} : { architecture: { input_modalities: vision ? ['text', 'image'] : ['text'], output_modalities: ['text'] } }),
+  architecture: { input_modalities: vision ? ['text', 'image'] : ['text'], output_modalities: ['text'] },
 })
-export const MODEL_PRESETS: Record<LlmProvider, ModelOption[]> = {
+const MODEL_PRESETS: Record<LlmProvider, ModelOption[]> = {
   openrouter: [
-    option(MODEL_DEFAULTS.openrouter.fastModel, 'Anthropic: Claude Haiku 4.5'),
-    option(MODEL_DEFAULTS.openrouter.smartModel, 'Anthropic: Claude Sonnet 4.6'),
-    option('openai/gpt-5.4-mini', 'OpenAI: GPT-5.4 Mini'),
-    option('openai/gpt-5.4', 'OpenAI: GPT-5.4'),
-    option('deepseek/deepseek-v4-flash', 'DeepSeek: DeepSeek V4 Flash'),
+    option('anthropic/claude-haiku-5.5', 'Claude Haiku 5.5', true),
+    option('anthropic/claude-sonnet-5.5', 'Claude Sonnet 5.5', true),
+    option('anthropic/claude-opus-5.5', 'Claude Opus 5.5', true),
+    option('anthropic/claude-fable-5.2', 'Claude Fable 5.2', true),
+    option('openai/gpt-6-luna', 'GPT-6 Luna', true),
+    option('openai/gpt-6.2-sol', 'GPT-6.2 Sol', true),
+    option('openai/gpt-6.2-astra', 'GPT-6.2 Astra', true),
+    option('deepseek/deepseek-v4.1-flash-1017', 'DeepSeek V4.1 Flash 1017', true),
   ],
-  openai: [option('gpt-5.4-mini', 'GPT-5.4 Mini'), option('gpt-5.4', 'GPT-5.4')],
+  openai: [
+    option('gpt-6-luna', 'GPT-6 Luna', true),
+    option('gpt-6.2-sol', 'GPT-6.2 Sol', true),
+    option('gpt-6.2-astra', 'GPT-6.2 Astra', true),
+  ],
   anthropic: [
-    option(MODEL_DEFAULTS.anthropic.fastModel, 'Claude Haiku 5.5', true),
-    option(MODEL_DEFAULTS.anthropic.smartModel, 'Claude Sonnet 5.5', true),
-    option('claude-haiku-4-5', 'Claude Haiku 4.5', true),
-    option('claude-sonnet-4-6', 'Claude Sonnet 4.6', true),
+    option('claude-haiku-5-5', 'Claude Haiku 5.5', true),
+    option('claude-sonnet-5-5', 'Claude Sonnet 5.5', true),
+    option('claude-opus-5-5', 'Claude Opus 5.5', true),
+    option('claude-fable-5-2', 'Claude Fable 5.2', true),
   ],
   ollama_cloud: [
-    option(MODEL_DEFAULTS.ollama_cloud.fastModel, 'Gemma 4 31B', true),
-    option(MODEL_DEFAULTS.ollama_cloud.smartModel, 'GPT-OSS 120B', false),
-    option('gpt-oss:20b', 'GPT-OSS 20B', false),
-    option('deepseek-v4.1-flash:1017', 'DeepSeek V4.1 Flash', true),
-    option('mistral-large-4', 'Mistral Large 4', true),
+    option('deepseek-v4.1-flash:1017', 'DeepSeek V4.1 Flash 1017', true),
+    option('glm-5.4', 'GLM-5.4', true),
+    option('kimi-k3.1-pro', 'Kimi K3.1 Pro', true),
     option('minimax-m3.1-flash', 'MiniMax M3.1 Flash', true),
+    option('gemma4:31b', 'Gemma 4 31B', true),
+    option('gpt-oss:20b', 'GPT-OSS 20B', false),
+    option('gpt-oss:120b', 'GPT-OSS 120B', false),
   ],
-  ollama: [option('llama3.2', 'Llama 3.2')],
+  ollama: [
+    option('gemma4:e2b', 'Gemma 4 E2B', true),
+    option('gemma4:e4b', 'Gemma 4 E4B', true),
+    option('qwen4:35b-a3b', 'Qwen 4 35B A3B', true),
+  ],
+}
+
+export function presetModels(provider: LlmProvider): ModelOption[] {
+  const { fastModel, smartModel } = MODEL_DEFAULTS[provider]
+  const models = new Map<string, ModelOption>([fastModel, smartModel].map(id => [id, { id, name: id }]))
+  for (const preset of MODEL_PRESETS[provider]) models.set(preset.id, preset)
+  return [...models.values()]
 }
 
 function stringList(value: unknown): string[] | undefined {
@@ -42,11 +62,13 @@ function stringList(value: unknown): string[] | undefined {
 }
 
 let catalog: Promise<ModelOption[]> | undefined
+let catalogExpiresAt = 0
 /** Share the public catalog across dialog openings; no provider key is sent. */
-export function openRouterModels(): Promise<ModelOption[]> {
-  if (catalog) return catalog
+function openRouterModels(): Promise<ModelOption[]> {
+  if (catalog && Date.now() < catalogExpiresAt) return catalog
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), 10_000)
+  catalogExpiresAt = Date.now() + 5 * 60_000
   catalog = fetch('https://openrouter.ai/api/v1/models', { signal: controller.signal, credentials: 'omit' })
     .then(async (response) => {
       if (!response.ok) throw new Error('Model catalog unavailable')
@@ -64,12 +86,38 @@ export function openRouterModels(): Promise<ModelOption[]> {
           supported_parameters: stringList(row.supported_parameters) })
       }
       if (!models.size) throw new Error('Empty model catalog')
-      const preferred = MODEL_PRESETS.openrouter.map((model) => model.id)
-      return [...models.values()].sort((a, b) => {
-        const ai = preferred.indexOf(a.id), bi = preferred.indexOf(b.id)
-        return (ai < 0 ? preferred.length : ai) - (bi < 0 ? preferred.length : bi) || a.name.localeCompare(b.name)
-      })
+      return [...models.values()]
     }).catch((error: unknown) => { catalog = undefined; throw error })
     .finally(() => clearTimeout(timeout))
   return catalog
+}
+
+export async function providerModels(provider: LlmProvider, key: string, signal: AbortSignal): Promise<ModelOption[]> {
+  let models: ModelOption[]
+  if (provider === 'openrouter') {
+    models = await openRouterModels()
+  } else {
+    const headers: Record<string, string> = { 'X-LLM-Provider': provider }
+    if (catalogNeedsKey(provider)) headers['X-LLM-Key'] = key
+    const result = await apiJson<{ models: ModelOption[] }>('/api/llm/models', {
+      headers, signal, skipHydrate: true, skipAuthCheck: true, cache: 'no-store',
+    })
+    models = result.models
+  }
+  const remaining = new Map(models.map(model => [model.id, model]))
+  const preferred: ModelOption[] = []
+  for (const preset of presetModels(provider)) {
+    const model = remaining.get(preset.id)
+    if (!model) continue
+    remaining.delete(preset.id)
+    preferred.push({
+      ...model, name: model.name === model.id ? preset.name : model.name,
+      architecture: {
+        input_modalities: model.architecture?.input_modalities ?? preset.architecture?.input_modalities,
+        output_modalities: model.architecture?.output_modalities ?? preset.architecture?.output_modalities,
+      },
+      supported_parameters: model.supported_parameters ?? preset.supported_parameters,
+    })
+  }
+  return preferred.concat([...remaining.values()].sort((a, b) => a.name.localeCompare(b.name)))
 }

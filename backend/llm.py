@@ -7,6 +7,7 @@ must be explicit and their remote endpoints cannot be overridden by callers.
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import mimetypes
 import os
@@ -22,17 +23,31 @@ OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 OPENAI_BASE_URL = "https://api.openai.com/v1"
 OLLAMA_CLOUD_BASE_URL = "https://ollama.com/v1"
 ANTHROPIC_BASE_URL = "https://api.anthropic.com"
-_DEFAULT_MODELS = {
-    "anthropic": "claude-haiku-5-5",
-    "openrouter": "anthropic/claude-haiku-4.5",
-    "openai": "gpt-5.4-mini",
-    "ollama_cloud": "gemma4:31b",
-    "ollama": "qwen2.5:7b",
-}
+_DEFAULTS_PATH = Path(__file__).resolve().parents[1] / "frontend/src/utils/modelDefaults.json"
+_MODEL_DEFAULTS = json.loads(_DEFAULTS_PATH.read_text(encoding="utf-8"))
 _KEY_ENV = {"anthropic": "ANTHROPIC_API_KEY", "openrouter": "OPENROUTER_API_KEY", "openai": "OPENAI_API_KEY"}
 # These model families reject forced tool choice. Native schema output avoids
 # that incompatibility without another provider request or model lookup.
-_NATIVE_ANTHROPIC = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1", "claude-mythos-5-1")
+_NATIVE_ANTHROPIC = (
+    "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
+    "claude-fable-5-1", "claude-mythos-5-1", "claude-fable-5-2", "claude-mythos-5-2",
+)
+# Reasoning shares the output budget. Use each preset's lowest supported
+# effort so short extraction and caption requests have room for the answer.
+_OPENAI_EFFORT = {
+    "gpt-6-luna": "none", "gpt-6.1-terra": "none",
+    "gpt-6.2-sol": "low", "gpt-6.2-astra": "low",
+}
+_MODEL_EFFORT = {
+    "openai": _OPENAI_EFFORT,
+    "openrouter": {
+        **{f"openai/{model}": effort for model, effort in _OPENAI_EFFORT.items()},
+        "anthropic/claude-haiku-5.5": "none", "anthropic/claude-sonnet-5.5": "low",
+        "anthropic/claude-opus-5.5": "low", "anthropic/claude-fable-5.2": "low",
+        "deepseek/deepseek-v4.1-flash": "none", "deepseek/deepseek-v4.1-flash-1017": "none",
+    },
+    "ollama": {"gemma4:e2b": "none", "gemma4:e4b": "none"},
+}
 
 # Provider SDKs can log request/response bodies and invalid generated content
 # before raising. Callers report sanitized LLMError instead of these bodies.
@@ -47,12 +62,24 @@ class LLMError(RuntimeError):
     """A sanitized transport failure, safe to return or log without a key."""
 
 
+def ollama_base_url(cfg: dict) -> str:
+    url = cfg.get("ollama_base_url") or cfg.get("llm_ollama_base_url") or "http://localhost:11434"
+    return url.rstrip("/").removesuffix("/v1")
+
+
+def configured_model(provider: str, cfg: dict, *, smart: bool = False) -> str:
+    return (
+        cfg.get("model") or cfg.get("llm_model") or cfg.get(f"{provider}_model")
+        or cfg.get(f"llm_{provider}_model") or _MODEL_DEFAULTS[provider]["smartModel" if smart else "fastModel"]
+    )
+
+
 def _settings(cfg: dict) -> tuple[str, str, str, int, float]:
     provider = cfg.get("provider", cfg.get("llm_provider", "ollama"))
     hosted = is_hosted() or cfg.get("hosted", False)
-    if provider not in _DEFAULT_MODELS or (hosted and provider == "ollama"):
+    if provider not in _MODEL_DEFAULTS or (hosted and provider == "ollama"):
         raise LLMError("This LLM provider is unavailable.")
-    model = cfg.get("model") or cfg.get("llm_model") or cfg.get(f"{provider}_model") or cfg.get(f"llm_{provider}_model") or _DEFAULT_MODELS[provider]
+    model = configured_model(provider, cfg, smart=cfg.get("model_role") == "smart")
     key = cfg.get("api_key")
     if not key and not hosted and provider in _KEY_ENV:
         key = os.getenv(_KEY_ENV[provider], "")
@@ -91,9 +118,7 @@ def _client(provider: str, key: str, cfg: dict, timeout: float):
         "openai": OPENAI_BASE_URL, "ollama_cloud": OLLAMA_CLOUD_BASE_URL,
     }.get(provider, OPENROUTER_BASE_URL)
     if provider == "ollama":
-        base_url = str(cfg.get("ollama_base_url", cfg.get("llm_ollama_base_url", "http://localhost:11434"))).rstrip("/")
-        if not base_url.endswith("/v1"):
-            base_url += "/v1"
+        base_url = ollama_base_url(cfg) + "/v1"
     # Even a redirect must not replay a visitor's source context to a new host.
     options = {"http_client": DefaultHttpxClient(follow_redirects=False)} if provider != "ollama" else {}
     return OpenAI(api_key=key, base_url=base_url, timeout=timeout, max_retries=retries, **options)
@@ -110,14 +135,12 @@ def _anthropic_options(model: str) -> dict:
     return {}
 
 
-def _completion_options(provider: str, tokens: int) -> dict:
-    # OpenAI's completion budget includes reasoning tokens. Avoid temperature
-    # overrides so reasoning models can use the same text and vision transport.
-    if provider == "openai":
-        return {"max_completion_tokens": tokens, "store": False}
-    if provider == "ollama_cloud":
-        return {"max_tokens": tokens, "reasoning_effort": "none"}
-    return {"max_tokens": tokens}
+def _completion_options(provider: str, model: str, tokens: int) -> dict:
+    options = {"max_completion_tokens": tokens, "store": False} if provider == "openai" else {"max_tokens": tokens}
+    effort = "none" if provider == "ollama_cloud" else _MODEL_EFFORT.get(provider, {}).get(model)
+    if effort:
+        options["reasoning_effort"] = effort
+    return options
 
 
 def _provider_error(provider: str, error: Exception, *, structured_output: bool = False) -> LLMError:
@@ -242,7 +265,7 @@ def complete(prompt: str, cfg: dict, system: str | None = None, images: list | N
                 response = client.messages.create(model=model, max_tokens=tokens, messages=messages, **kwargs)
                 text = "".join(part.text for part in response.content if getattr(part, "type", "text") == "text")
                 return _validate_completion(text, response.stop_reason)
-            response = client.chat.completions.create(model=model, messages=messages, **_completion_options(provider, tokens))
+            response = client.chat.completions.create(model=model, messages=messages, **_completion_options(provider, model, tokens))
             return _validate_completion(response.choices[0].message.content, response.choices[0].finish_reason, response.choices[0].message.refusal)
     except LLMError:
         raise
@@ -285,13 +308,13 @@ def structured(prompt: str, cfg: dict, response_model: type[T], system: str | No
                 prompt_json = mode_name in {"md_json", "prompt"}
                 routing = {"extra_body": {"provider": {"require_parameters": True}}} if provider == "openrouter" and not prompt_json else {}
                 if native:
-                    response = client.chat.completions.parse(model=model, messages=messages, response_format=response_model, **_completion_options(provider, tokens), **routing)
+                    response = client.chat.completions.parse(model=model, messages=messages, response_format=response_model, **_completion_options(provider, model, tokens), **routing)
                     _validate_completion(response.choices[0].message.content, response.choices[0].finish_reason, response.choices[0].message.refusal)
                     result = response.choices[0].message.parsed
                 else:
                     mode = instructor.Mode.MD_JSON if prompt_json else (instructor.Mode.TOOLS if mode_name == "tools" else instructor.Mode.JSON)
                     wrapped = instructor.from_openai(client, mode=mode)
-                    result = wrapped.chat.completions.create(model=model, messages=messages, response_model=response_model, max_retries=retries, **_completion_options(provider, tokens), **routing)
+                    result = wrapped.chat.completions.create(model=model, messages=messages, response_model=response_model, max_retries=retries, **_completion_options(provider, model, tokens), **routing)
             # Instructor subclasses may carry transport-private attributes;
             # return an ordinary domain model across module boundaries.
             return response_model.model_validate(result.model_dump())

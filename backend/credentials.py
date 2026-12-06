@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from backend.utils.environment import hosted_mode
 
 Provider = Literal["anthropic", "openrouter", "openai", "ollama_cloud", "ollama"]
-_MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+\-]{0,199}$")
+MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+\-]{0,199}$")
 _FAST_SECTIONS = (
     "captioning", "topic_extractor", "subtopic_extractor", "content_synthesizer",
     "semantic_linker", "query_router", "multi_hop_reasoner", "self_rag",
@@ -32,6 +32,10 @@ def is_hosted() -> bool:
     return hosted_mode()
 
 
+def valid_provider_key(key: str) -> bool:
+    return 0 < len(key) <= 4096 and all(33 <= ord(c) <= 126 for c in key)
+
+
 def get_credentials(request: Request) -> LLMCredentials | None:
     """Require explicit headers in hosted mode; preserve self-host defaults."""
     headers = request.headers
@@ -43,9 +47,9 @@ def get_credentials(request: Request) -> LLMCredentials | None:
     provider, key, fast, smart = values
     if provider not in ("anthropic", "openrouter", "openai", "ollama_cloud", "ollama") or (is_hosted() and provider == "ollama"):
         raise HTTPException(401, "Connect OpenAI, OpenRouter, Anthropic or Ollama Cloud in Settings.")
-    if provider != "ollama" and (not key or len(key) > 4096 or any(ord(c) < 33 or ord(c) > 126 for c in key)):
+    if provider != "ollama" and not valid_provider_key(key):
         raise HTTPException(401, "A valid provider key is required.")
-    if not _MODEL.fullmatch(fast) or not _MODEL.fullmatch(smart):
+    if not MODEL_ID.fullmatch(fast) or not MODEL_ID.fullmatch(smart):
         raise HTTPException(401, "Choose both a fast model and a smart model in Settings.")
     return LLMCredentials(provider=provider, api_key=SecretStr(key), model_fast=fast, model_smart=smart)
 
