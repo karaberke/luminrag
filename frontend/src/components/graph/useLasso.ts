@@ -1,9 +1,8 @@
 import { useEffect, type RefObject } from 'react'
 import { useSigma } from '@react-sigma/core'
 import { pointInPolygon, type Point } from '../../utils/graphGestures'
-import { useGraphStore } from './useGraphStore'
 
-export function useLasso(enabled: boolean, path: RefObject<SVGPathElement | null>): void {
+export function useLasso(enabled: boolean, path: RefObject<SVGPathElement | null>, onSelect: (ids: string[]) => void): void {
   const sigma = useSigma()
   useEffect(() => {
     if (!enabled) return
@@ -26,7 +25,7 @@ export function useLasso(enabled: boolean, path: RefObject<SVGPathElement | null
     const up = () => {
       if (points.length > 2) {
         const selected = sigma.getGraph().filterNodes((id, attrs) => !sigma.getNodeState(id).isHidden && pointInPolygon(sigma.graphToViewport(attrs as { x: number; y: number }), points))
-        useGraphStore.getState().setSelection(selected)
+        onSelect(selected)
       }
       points = []
       overlay?.setAttribute('d', '')
@@ -35,5 +34,5 @@ export function useLasso(enabled: boolean, path: RefObject<SVGPathElement | null
     window.addEventListener('mousemove', move)
     window.addEventListener('mouseup', up)
     return () => { container.removeEventListener('mousedown', down, true); window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); overlay?.setAttribute('d', '') }
-  }, [sigma, enabled, path])
+  }, [sigma, enabled, path, onSelect])
 }

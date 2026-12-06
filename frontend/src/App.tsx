@@ -1,17 +1,16 @@
 import BrandMark from './components/BrandMark'
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from 'react'
 import { liveQuery } from 'dexie'
 import type { EvidenceChunk, GraphChangedDetail, GraphData, GraphNode, Message, NodeType } from './types'
-const GraphPanel = lazy(() => import('./components/GraphPanel'))
-const SourceViewer = lazy(() => import('./components/source/SourceViewer'))
 import MessageBubble from './components/MessageBubble'
 import QueryInput from './components/QueryInput'
 import NodeDetailPanel from './components/NodeDetailPanel'
 import UploadModal from './components/UploadModal'
+import Modal from './components/Modal'
 import AccessGate from './components/AccessGate'
 import SettingsModal from './components/SettingsModal'
 import WorkspaceToolbar from './components/WorkspaceToolbar'
-import { useTheme } from './theme'
+import { useWorkspaceSession } from './hooks/useWorkspaceSession'
 import {
   ApiError,
   apiFetch,
@@ -22,13 +21,17 @@ import {
   isAuthError,
 } from './utils/api'
 import { endSession, fetchAuthStatus, observeSessionStatus } from './utils/auth'
-import { applyNodeUpdates, evidenceForNode, highlightGraphTrace, retainGraphTrace, type NodeEvidenceState } from './utils/graph'
-import { activeWorkspaceId, clearWorkspaceData, db, pendingIngestJobs, preloadSources, settleIngestOriginals, withOriginalsLock } from './storage/db'
-import { restoreSelectedWorkspace, scheduleWorkspaceSave } from './utils/workspaces'
+import { evidenceForNode, type GraphTab, type NodeEvidenceState } from './utils/graph'
+import { emptyAnswerGraph, reduceAnswerGraph, visibleAnswerGraph } from './utils/answerGraph'
+import { activeWorkspaceId, clearWorkspaceData, db, hasCachedMaterials, invalidateWorkspaceCache, pendingIngestJobs, preloadSources, settleIngestOriginals, withOriginalsLock, workspaceGeneration } from './storage/db'
+import { scheduleWorkspaceSave } from './utils/workspaces'
 import { finishOpenRouterConnection, getLlmSettings, loadLlmSettings } from './utils/settings'
 import { applyGraphOps, resetGraphHistory } from './components/graph/useGraphStore'
 import { DEFAULT_QUERY_SETTINGS, queryWorkspace, type QuerySettings } from './utils/query'
 import { ASSOCIATION_VERSION, normalizeGraphConnections } from './utils/connections'
+
+const GraphPanel = lazy(() => import('./components/GraphPanel'))
+const SourceViewer = lazy(() => import('./components/source/SourceViewer'))
 
 /** connecting: waking server / checking status · locked: access key needed · error: status check failed */
 type AuthPhase = 'connecting' | 'locked' | 'error' | 'ready'
@@ -55,41 +58,44 @@ interface AddNodePayload {
   parent_subtopic_keys?: string[]
 }
 
-const EMPTY_GRAPH: GraphData = { nodes: [], edges: [], association_version: ASSOCIATION_VERSION }
-const INGEST_JOB_KEY = 'lumin-ingest-job'
-const ingestJobKey = () => `${INGEST_JOB_KEY}:${activeWorkspaceId()}`
+const ingestJobKey = (workspaceId = activeWorkspaceId()) => `lumin-ingest-job:${workspaceId}`
+const ingestCommitKey = (workspaceId: string) => `lumin-ingest-commit:${workspaceId}`
+const workspaceClearedKey = (workspaceId: string) => `lumin-workspace-cleared:${workspaceId}`
 const HEALTH_TIMEOUT_MS = 10_000
 const HEALTH_RETRY_MS = 3000
+
+const graphMedia = '(max-width: 899px)'
+function subscribeGraphViewport(onChange: () => void) {
+  const query = window.matchMedia(graphMedia)
+  query.addEventListener('change', onChange)
+  return () => query.removeEventListener('change', onChange)
+}
+const graphCoversScreen = () => window.matchMedia(graphMedia).matches
 
 function generateId() {
   return Math.random().toString(36).slice(2)
 }
 
-function unhighlighted(data: GraphData): GraphData {
-  return {
-    ...data,
-    nodes: data.nodes.map((n) => ({ ...n, highlighted: false })),
-    edges: data.edges.map((e) => ({ ...e, highlighted: false })),
-  }
-}
-
 export default function App() {
   const [messages, setMessages] = useState<Message[]>([])
-  const [workspaceId, setWorkspaceId] = useState(activeWorkspaceId)
   const [messagesLoadedFor, setMessagesLoadedFor] = useState<string | null>(null)
   const [hosted, setHosted] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [activeSource, setActiveSource] = useState<EvidenceChunk | null>(null)
   const [providerReady, setProviderReady] = useState(false)
   const [storageError, setStorageError] = useState<string | null>(null)
-  const [workspaceLoading, setWorkspaceLoading] = useState(true)
-  const [graph, setGraph] = useState<GraphData>(EMPTY_GRAPH)
+  const [answerGraph, dispatchGraph] = useReducer(reduceAnswerGraph, activeWorkspaceId(), emptyAnswerGraph)
+  const graph = useMemo(() => visibleAnswerGraph(answerGraph), [answerGraph])
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null)
   const [evidenceVersion, setEvidenceVersion] = useState(0)
   const [evidenceState, setEvidenceState] = useState<NodeEvidenceState | null>(null)
   const [loading, setLoading] = useState(false)
   const [querySettings, setQuerySettings] = useState<QuerySettings>({ ...DEFAULT_QUERY_SETTINGS })
-  const [sidebarOpen, setSidebarOpen] = useState(() => typeof window === 'undefined' || window.innerWidth >= 768)
+  const [graphOpen, setGraphOpen] = useState(false)
+  const narrowViewport = useSyncExternalStore(subscribeGraphViewport, graphCoversScreen, () => false)
+  const [graphScope, setGraphScope] = useState<GraphTab>('full')
+  const [graphError, setGraphError] = useState<string | null>(null)
+  const [hasMaterials, setHasMaterials] = useState(false)
   const [maximized, setMaximized] = useState(false)
   const [fullscreen, setFullscreen] = useState(false)
   const [isGraphLoading, setIsGraphLoading] = useState(true)
@@ -107,32 +113,32 @@ export default function App() {
     const id = localStorage.getItem(ingestJobKey())
     return id ? { id, stage: 'Connecting…' } : null
   })
-  const messagesEndRef = useRef<HTMLDivElement>(null)
-  const baseGraphRef = useRef<GraphData>(EMPTY_GRAPH)
+  const feedRef = useRef<HTMLDivElement>(null)
+  const sourceScroll = useRef<number | null>(null)
+  const sourceOrigin = useRef<HTMLElement | null>(null)
+  const graphOrigin = useRef<HTMLElement | null>(null)
+  const historyAssociationVersion = useRef<number | undefined>(ASSOCIATION_VERSION)
   const nodeDetailRef = useRef<HTMLDivElement>(null)
   const graphLoadRef = useRef<AbortController | null>(null)
-  const traceInvalidationPendingRef = useRef(false)
   const suggestionsLoadRef = useRef<AbortController | null>(null)
   const queryAbortRef = useRef<AbortController | null>(null)
-  const previousWorkspaceRef = useRef<string | null>(null)
-  const { theme, toggleTheme } = useTheme()
-  const isDark = theme === 'dark'
+  const observedIngestCommits = useRef(new Set<string>())
   const canConnect = authPhase === 'ready' && (!hosted || providerReady)
-  const isReady = canConnect && !workspaceLoading && !clearing
 
   const resumeIngestJobs = useCallback(async (ownerWorkspace: string, failure?: IngestJobState) => {
     const pending = await pendingIngestJobs(ownerWorkspace)
-    const legacy = localStorage.getItem(`${INGEST_JOB_KEY}:${ownerWorkspace}`)
-    const ids = legacy && !pending.includes(legacy) ? [...pending, legacy] : pending
+    const legacy = localStorage.getItem(ingestJobKey(ownerWorkspace))
     if (activeWorkspaceId() !== ownerWorkspace) return
     setIngestJob((current) => {
-      const next = current && !current.failed && ids.includes(current.id) ? current.id : ids[0]
-      return next ? current?.id === next && !current.failed ? current : { id: next, stage: 'Connecting…' } : failure ?? (current?.failed ? current : null)
+      if (current && !current.failed && (pending.includes(current.id) || current.id === legacy)) return current
+      const next = pending[0] ?? legacy
+      if (next) return { id: next, stage: 'Connecting…' }
+      return failure ?? (current?.failed ? current : null)
     })
   }, [])
 
   const finishIngestJob = useCallback(async (ownerWorkspace: string, jobId: string, failure?: IngestJobState) => {
-    const key = `${INGEST_JOB_KEY}:${ownerWorkspace}`
+    const key = ingestJobKey(ownerWorkspace)
     if (localStorage.getItem(key) === jobId) localStorage.removeItem(key)
     await resumeIngestJobs(ownerWorkspace, failure)
   }, [resumeIngestJobs])
@@ -140,12 +146,16 @@ export default function App() {
   useEffect(() => {
     let disposed = false
     loadLlmSettings().then(() => finishOpenRouterConnection()).then(() => {
-      if (!disposed) { setProviderReady(!!getLlmSettings().key); setWorkspaceId(activeWorkspaceId()) }
+      if (!disposed) setProviderReady(!!getLlmSettings().key)
     }).catch((error) => { if (!disposed) { setStorageError(errorMessage(error)); setSettingsOpen(true) } })
     const settings = () => { setProviderReady(!!getLlmSettings().key) }
     const failure = (event: Event) => setStorageError(String((event as CustomEvent).detail))
     const save = (event: Event) => scheduleWorkspaceSave((event as CustomEvent<string>).detail)
-    const source = (event: Event) => setActiveSource((event as CustomEvent<EvidenceChunk>).detail)
+    const source = (event: Event) => {
+      sourceOrigin.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+      sourceScroll.current = feedRef.current?.scrollTop ?? null
+      setActiveSource((event as CustomEvent<EvidenceChunk>).detail)
+    }
     window.addEventListener('lumin-settings-changed', settings)
     window.addEventListener('lumin-storage-error', failure)
     window.addEventListener('lumin-workspace-mutated', save)
@@ -172,17 +182,33 @@ export default function App() {
     suggestionsLoadRef.current = null
     cancelActiveQuery()
     setSuggestions([])
+    observedIngestCommits.current.clear()
     setIngestJob(null)
     setUploadOpen(false)
+    graphOrigin.current = null
+    setGraphOpen(false)
+    setSettingsOpen(false)
+    setClearDataOpen(false)
+    setFullscreen(false)
+    setGraphError(null)
+    setHasMaterials(false)
+    sourceScroll.current = null
+    sourceOrigin.current = null
     setActiveSource(null)
     setEvidenceState(null)
     setEditMode(false)
     setMessagesLoadedFor(null)
     setMessages([])
-    setGraph(EMPTY_GRAPH)
-    baseGraphRef.current = EMPTY_GRAPH
+    dispatchGraph({ type: 'reset', workspaceId: activeWorkspaceId() })
     setSelectedNodeId(null)
   }, [cancelGraphLoad, cancelActiveQuery])
+
+  const showClearedWorkspace = useCallback((id: string) => {
+    resetGraphHistory()
+    resetLoadedData()
+    setMessagesLoadedFor(id)
+    setIsGraphLoading(false)
+  }, [resetLoadedData])
 
   useEffect(() => () => {
     graphLoadRef.current?.abort()
@@ -270,7 +296,7 @@ export default function App() {
   // A protected request returned 401/403 — re-check the session and show the
   // access screen if it has expired. One check at a time; never loops.
   useEffect(() => {
-    if (!isReady) return
+    if (!canConnect) return
     return observeSessionStatus(
       (status) => {
         setTokenRequired(status.token_required)
@@ -281,38 +307,34 @@ export default function App() {
       },
       (error) => { console.warn('Auth re-check failed:', error) },
     )
-  }, [isReady, resetLoadedData])
+  }, [canConnect, resetLoadedData])
 
   // ---------------------------------------------------------------------------
   // Graph + suggestions. Each load supersedes (aborts) the previous one so a
   // slow, stale response can never overwrite a newer graph or a clear.
   // ---------------------------------------------------------------------------
-  const loadGraph = useCallback((preserveTrace = false) => {
-    // An invalidating load that was aborted or failed still invalidates whichever load commits next.
-    if (!preserveTrace) traceInvalidationPendingRef.current = true
-    const keepTrace = preserveTrace && !traceInvalidationPendingRef.current
+  const loadGraph = useCallback((edit?: Partial<GraphChangedDetail> | null) => {
+    const ownerWorkspace = activeWorkspaceId()
+    dispatchGraph({ type: 'refresh', workspaceId: ownerWorkspace, edit })
     graphLoadRef.current?.abort()
     const controller = new AbortController()
     graphLoadRef.current = controller
-    const ownerWorkspace = activeWorkspaceId()
-    return apiJson<GraphData>('/api/graph', { signal: controller.signal, cache: 'no-store' })
+    return apiJson<GraphData>('/api/graph', { signal: controller.signal, cache: 'no-store', workspaceId: ownerWorkspace })
       .then(async (data) => {
         const normalized = await normalizeGraphConnections(data)
         if (controller.signal.aborted || activeWorkspaceId() !== ownerWorkspace) return
-        const next = normalized.nodes.length > 0 ? unhighlighted(normalized) : EMPTY_GRAPH
         // Old inverse operations can refer to removed parallel edge identities.
-        if (baseGraphRef.current.association_version !== next.association_version) resetGraphHistory()
-        baseGraphRef.current = next
-        // Read the trace shown now, never one captured when this request started.
-        setGraph((previous) => keepTrace ? retainGraphTrace(previous, next) : next)
-        traceInvalidationPendingRef.current = false
-        setSelectedNodeId((id) => id && next.nodes.some((node) => node.id === id) ? id : null)
-        setEvidenceVersion((version) => version + 1)
+        if (historyAssociationVersion.current !== normalized.association_version) resetGraphHistory()
+        historyAssociationVersion.current = normalized.association_version
+        setGraphError(null)
+        dispatchGraph({ type: 'loaded', workspaceId: ownerWorkspace, graph: normalized })
+        setSelectedNodeId((id) => id && normalized.nodes.some((node) => node.id === id) ? id : null)
+        if (!edit?.positionOnly || edit.workspaceId !== ownerWorkspace) setEvidenceVersion(version => version + 1)
         return true
       })
       .catch((err) => {
         if (!controller.signal.aborted && !isAbortError(err)) {
-          console.warn('Could not load graph from backend:', err)
+          setGraphError(errorMessage(err))
         }
         return false
       })
@@ -340,59 +362,53 @@ export default function App() {
   const clearChat = () => {
     cancelActiveQuery()
     setMessages([])
-    setGraph(baseGraphRef.current)
+    dispatchGraph({ type: 'clearChat' })
+    setGraphScope('full')
     setSelectedNodeId(null)
   }
 
-  // Restore the browser's workspace before protected reads, including after a server restart.
-  useEffect(() => {
-    if (!canConnect) return
-    let cancelled = false
-    setIsGraphLoading(true)
-    restoreSelectedWorkspace(previousWorkspaceRef.current, hosted).then(async (id) => {
-      if (cancelled || id !== activeWorkspaceId()) return
-      previousWorkspaceRef.current = id
-      setWorkspaceId(id)
-      const saved = await db.chats.get(id)
-      if (cancelled) return
-      setMessages((saved?.messages ?? []).map((message) => ({ ...message, timestamp: new Date(message.timestamp) })))
+  const workspace = useWorkspaceSession(canConnect, hosted, {
+    leaving() {
+      cancelActiveQuery()
+      cancelGraphLoad()
+      suggestionsLoadRef.current?.abort()
+      setActiveSource(null)
+    },
+    changed() {
+      resetLoadedData()
+      resetGraphHistory()
+    },
+    restored(id, savedMessages) {
+      setMessages(savedMessages)
       setMessagesLoadedFor(id)
-      setWorkspaceLoading(false)
-      await resumeIngestJobs(id)
-      loadGraph(); loadSuggestions()
-    }).catch((error) => { if (!cancelled) { setStorageError(errorMessage(error)); setIsGraphLoading(false); setWorkspaceLoading(false) } })
-    return () => { cancelled = true }
-  }, [canConnect, workspaceId, hosted, loadGraph, loadSuggestions, resumeIngestJobs])
+      setHasMaterials(hasCachedMaterials())
+      setIsGraphLoading(true)
+      loadGraph()
+      loadSuggestions()
+    },
+  })
+  const { workspaceId } = workspace
+  const isReady = workspace.ready && !clearing
 
   useEffect(() => {
-    const changing = () => { cancelActiveQuery(); cancelGraphLoad(); setActiveSource(null); setWorkspaceLoading(true) }
-    const ended = () => setWorkspaceLoading(false)
-    const change = () => {
-      cancelGraphLoad(); cancelActiveQuery(); suggestionsLoadRef.current?.abort()
-      setMessagesLoadedFor(null); setMessages([]); setGraph(EMPTY_GRAPH); baseGraphRef.current = EMPTY_GRAPH
-      setWorkspaceLoading(true)
-      setSelectedNodeId(null); setEvidenceState(null); setSuggestions([]); setIngestJob(null)
-      setActiveSource(null)
-      setWorkspaceId(activeWorkspaceId()); resetGraphHistory()
-    }
     const graphChanged = (event: Event) => {
-      // Legacy or malformed details, and other workspaces' saves, clear the trace as before.
+      if (!isReady) return
       const detail = (event as CustomEvent<Partial<GraphChangedDetail> | null | undefined>).detail
-      loadGraph(detail?.positionOnly === true && detail.workspaceId === activeWorkspaceId())
+      loadGraph(detail)
     }
-    const assetsChanged = () => setEvidenceVersion((version) => version + 1)
-    window.addEventListener('lumin-workspace-changed', change)
-    window.addEventListener('lumin-workspace-changing', changing)
-    window.addEventListener('lumin-workspace-transition-ended', ended)
+    const assetsChanged = () => {
+      setHasMaterials(hasCachedMaterials())
+      setEvidenceVersion((version) => version + 1)
+    }
     window.addEventListener('lumin-graph-changed', graphChanged)
     window.addEventListener('lumin-assets-updated', assetsChanged)
-    return () => { window.removeEventListener('lumin-workspace-changed', change); window.removeEventListener('lumin-workspace-changing', changing); window.removeEventListener('lumin-workspace-transition-ended', ended); window.removeEventListener('lumin-graph-changed', graphChanged); window.removeEventListener('lumin-assets-updated', assetsChanged) }
-  }, [cancelGraphLoad, cancelActiveQuery, loadGraph])
+    return () => { window.removeEventListener('lumin-graph-changed', graphChanged); window.removeEventListener('lumin-assets-updated', assetsChanged) }
+  }, [isReady, loadGraph])
 
   useEffect(() => {
     if (!workspaceId || messagesLoadedFor !== workspaceId) return
-    const timer = setTimeout(() => { db.chats.put({ workspaceId, messages }).catch((error) => setStorageError(errorMessage(error))) }, 150)
-    return () => clearTimeout(timer)
+    const save: Promise<unknown> = messages.length ? db.chats.put({ workspaceId, messages }) : db.chats.delete(workspaceId)
+    save.catch((error) => setStorageError(errorMessage(error)))
   }, [messages, messagesLoadedFor, workspaceId])
 
   // ---------------------------------------------------------------------------
@@ -422,10 +438,22 @@ export default function App() {
   }, [workspaceId])
 
   const pollingJobId = ingestJob && !ingestJob.failed ? ingestJob.id : null
+  const notifyOtherTabs = useCallback((key: string, value: string) => {
+    try { localStorage.setItem(key, value) }
+    catch { setStorageError('The server saved this change. Reload other open tabs to see it there.') }
+  }, [])
+  const refreshCommittedIngest = useCallback((jobId: string) => {
+    if (observedIngestCommits.current.has(jobId)) return
+    observedIngestCommits.current.add(jobId)
+    loadGraph()
+    loadSuggestions()
+  }, [loadGraph, loadSuggestions])
 
   useEffect(() => {
     if (!pollingJobId || !isReady) return
     const pollingWorkspaceId = workspaceId
+    const generation = workspaceGeneration(pollingWorkspaceId)
+    const stillSelected = () => activeWorkspaceId() === pollingWorkspaceId && workspaceGeneration(pollingWorkspaceId) === generation
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
 
@@ -439,28 +467,28 @@ export default function App() {
         if (res.status === 404) {
           // A missing job has no reliable completion outcome; keep committed originals.
           const originals = await settleIngestOriginals(pollingJobId, null, pollingWorkspaceId)
-          if (activeWorkspaceId() !== pollingWorkspaceId) return
+          if (!stillSelected()) return
           if (originals === 'discarded') setStorageError('This upload\'s final status is unavailable. Saved originals were not replaced. Re-upload the files to finish processing and refresh their previews.')
           await finishIngestJob(pollingWorkspaceId, pollingJobId)
           return
         }
         if (!res.ok) throw new ApiError(res.status, res.statusText)
         const job: { status: string; progress_stage?: string; error?: string | null; result?: { ingested_source_ids?: string[]; failed?: string[] } } = await res.json()
-        if (controller.signal.aborted) return
+        if (controller.signal.aborted || !stillSelected()) return
         if (job.status === 'done') {
+          refreshCommittedIngest(pollingJobId)
+          notifyOtherTabs(ingestCommitKey(pollingWorkspaceId), pollingJobId)
           const committedSources = job.result?.ingested_source_ids
           const originals = await settleIngestOriginals(pollingJobId, committedSources, pollingWorkspaceId)
-          if (activeWorkspaceId() !== pollingWorkspaceId) return
+          if (!stillSelected()) return
           if (originals === 'discarded' && !Array.isArray(committedSources)) setStorageError('This server did not confirm which files were processed. Saved originals were not replaced. Update the server and re-upload the files to refresh their previews.')
           else if (originals === 'ambiguous') setStorageError('Overlapping uploads could not be matched to an exact original revision. Saved originals were kept. Re-upload those files one batch at a time to refresh their previews.')
           else if (job.result?.failed?.length) setStorageError(`Some files could not be processed: ${job.result.failed.join(', ')}. Their saved originals were kept. Re-upload those files to try again.`)
+          scheduleWorkspaceSave(pollingWorkspaceId)
           await finishIngestJob(pollingWorkspaceId, pollingJobId)
-          loadGraph()
-          loadSuggestions()
-          scheduleWorkspaceSave()
         } else if (job.status === 'failed' || job.status === 'cancelled') {
           await settleIngestOriginals(pollingJobId, null, pollingWorkspaceId)
-          if (activeWorkspaceId() !== pollingWorkspaceId) return
+          if (!stillSelected()) return
           const reason = job.status === 'cancelled' ? 'Ingestion cancelled because the data was cleared.' : `Failed: ${job.error ?? 'unknown error'}`
           await finishIngestJob(pollingWorkspaceId, pollingJobId, { id: pollingJobId, stage: reason, failed: true })
         } else {
@@ -481,7 +509,7 @@ export default function App() {
       controller.abort()
       clearTimeout(timer)
     }
-  }, [pollingJobId, isReady, workspaceId, loadGraph, loadSuggestions, finishIngestJob])
+  }, [pollingJobId, isReady, workspaceId, refreshCommittedIngest, finishIngestJob, notifyOtherTabs])
 
   // Hide a failed-job notice after a few seconds
   const ingestFailed = ingestJob?.failed ?? false
@@ -491,31 +519,59 @@ export default function App() {
     return () => clearTimeout(t)
   }, [ingestFailed])
 
-  // Multi-tab sync: if another tab finishes/clears the job, stop polling here too
   useEffect(() => {
     const handler = (e: StorageEvent) => {
-      if (e.key === ingestJobKey()) {
-        resumeIngestJobs(activeWorkspaceId()).catch((error) => setStorageError(errorMessage(error)))
-        if (isReady) {
-          loadGraph()
-          loadSuggestions()
-        }
+      if (workspaceId !== activeWorkspaceId()) return
+      if (e.key === workspaceClearedKey(workspaceId) && e.newValue) {
+        invalidateWorkspaceCache(workspaceId)
+        showClearedWorkspace(workspaceId)
+        return
+      }
+      if (!isReady) return
+      if (e.key === ingestJobKey(workspaceId)) {
+        resumeIngestJobs(workspaceId).catch((error) => setStorageError(errorMessage(error)))
+      } else if (e.key === ingestCommitKey(workspaceId) && e.newValue && localStorage.getItem(e.key) === e.newValue) {
+        refreshCommittedIngest(e.newValue)
       }
     }
     window.addEventListener('storage', handler)
     return () => window.removeEventListener('storage', handler)
-  }, [isReady, loadGraph, loadSuggestions, resumeIngestJobs])
+  }, [isReady, workspaceId, refreshCommittedIngest, resumeIngestJobs, showClearedWorkspace])
 
   const handleJobStarted = useCallback((jobId: string, ownerWorkspace = activeWorkspaceId()) => {
-    localStorage.setItem(`${INGEST_JOB_KEY}:${ownerWorkspace}`, jobId)
+    localStorage.setItem(ingestJobKey(ownerWorkspace), jobId)
     if (ownerWorkspace === activeWorkspaceId()) setIngestJob({ id: jobId, stage: 'Queued…' })
   }, [])
 
   const closeUpload = useCallback(() => setUploadOpen(false), [])
 
-  useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+  const exchanges = useMemo(() => {
+    const turns: Message[][] = []
+    for (const message of messages) {
+      if (message.role === 'user' || !turns.length) turns.push([message])
+      else turns[turns.length - 1].push(message)
+    }
+    return turns
   }, [messages])
+  const latestQuestion = messages.findLast(message => message.role === 'user')?.id
+  useLayoutEffect(() => {
+    const feed = feedRef.current
+    const question = latestQuestion && document.getElementById(`turn-${latestQuestion}`)
+    if (feed && question && sourceScroll.current === null) {
+      feed.scrollTop += question.getBoundingClientRect().top - feed.getBoundingClientRect().top - 24
+    }
+  }, [latestQuestion])
+
+  useLayoutEffect(() => {
+    if (!activeSource && sourceScroll.current !== null) {
+      if (feedRef.current) feedRef.current.scrollTop = sourceScroll.current
+      const origin = sourceOrigin.current
+      const target = origin?.isConnected ? origin : nodeDetailRef.current ?? feedRef.current
+      target?.focus({ preventScroll: true })
+      sourceOrigin.current = null
+      sourceScroll.current = null
+    }
+  }, [activeSource])
 
   // ---------------------------------------------------------------------------
   // Selection — only the id is stored; the node itself is always read from the
@@ -554,18 +610,8 @@ export default function App() {
     selectedNodeId !== null &&
     (!evidenceState || evidenceState.nodeId !== selectedNodeId || evidenceState.version !== evidenceVersion)
 
-  const handleFirstKeystroke = () => {
-    setGraph((prev) => {
-      if (!prev.nodes.some((n) => n.highlighted)) return prev
-      return {
-        nodes: prev.nodes.map((n) => ({ ...n, highlighted: false, hopIndex: undefined })),
-        edges: prev.edges.map((e) => ({ ...e, highlighted: false })),
-      }
-    })
-  }
-
   const handleQuery = async (query: string) => {
-    if (!isReady || clearing) return
+    if (!isReady) return
     queryAbortRef.current?.abort()
     const controller = new AbortController()
     queryAbortRef.current = controller
@@ -577,14 +623,16 @@ export default function App() {
     }
     setMessages((prev) => [...prev, userMsg])
     setLoading(true)
-    setGraph(baseGraphRef.current)
+    const ownerWorkspace = activeWorkspaceId()
+    const answerId = generateId()
+    dispatchGraph({ type: 'question', workspaceId: ownerWorkspace, answerId })
 
     try {
       const result = await queryWorkspace(query, { ...querySettings, signal: controller.signal })
-      if (controller.signal.aborted) return
-      const assistantMsg: Message = { id: generateId(), timestamp: new Date(), ...result }
+      if (controller.signal.aborted || activeWorkspaceId() !== ownerWorkspace) return
+      const assistantMsg: Message = { id: answerId, timestamp: new Date(), ...result }
       setMessages((prev) => [...prev, assistantMsg])
-      setGraph(highlightGraphTrace(baseGraphRef.current, result.hops ?? [], assistantMsg.id))
+      dispatchGraph({ type: 'answered', workspaceId: ownerWorkspace, answerId, hops: result.hops ?? [] })
     } catch (error) {
       if (controller.signal.aborted || isAbortError(error)) return
       setMessages((prev) => [
@@ -614,11 +662,12 @@ export default function App() {
       await withOriginalsLock(ownerWorkspace, async () => {
         await apiRequest('/api/data', { method: 'DELETE', workspaceId: ownerWorkspace })
         await clearWorkspaceData(ownerWorkspace)
-        localStorage.removeItem(`${INGEST_JOB_KEY}:${ownerWorkspace}`)
+        localStorage.removeItem(ingestJobKey(ownerWorkspace))
+        localStorage.removeItem(ingestCommitKey(ownerWorkspace))
+        notifyOtherTabs(workspaceClearedKey(ownerWorkspace), crypto.randomUUID())
       })
       if (activeWorkspaceId() !== ownerWorkspace) return
-      resetGraphHistory()
-      resetLoadedData()
+      showClearedWorkspace(ownerWorkspace)
     } catch (e) {
       setStorageError(`Clear failed: ${errorMessage(e)}`)
     } finally {
@@ -655,9 +704,11 @@ export default function App() {
 
   const handleUpdateNode = async (id: string, updates: Record<string, unknown>) => {
     if (!isReady) return
+    const ownerWorkspace = activeWorkspaceId()
+    const generation = workspaceGeneration(ownerWorkspace)
     await applyGraphOps([{ op: 'update_node', id, updates }])
-    baseGraphRef.current = applyNodeUpdates(baseGraphRef.current, id, updates)
-    setGraph((previous) => applyNodeUpdates(previous, id, updates))
+    if (ownerWorkspace !== activeWorkspaceId() || generation !== workspaceGeneration(ownerWorkspace)) return
+    dispatchGraph({ type: 'patchNode', workspaceId: ownerWorkspace, nodeId: id, updates })
     setEvidenceVersion((version) => version + 1)
   }
 
@@ -673,62 +724,138 @@ export default function App() {
     catch (error) { setStorageError(errorMessage(error)) }
   }
 
+  const openGraph = (scope: GraphTab, answerId?: string) => {
+    if (document.activeElement instanceof HTMLElement) graphOrigin.current = document.activeElement
+    if (answerId) dispatchGraph({ type: 'select', workspaceId, answerId })
+    setSelectedNodeId(null)
+    setGraphScope(scope)
+    setGraphOpen(true)
+  }
+  const closeGraph = () => {
+    setGraphOpen(false)
+    setFullscreen(false)
+    setEditMode(false)
+  }
+  useLayoutEffect(() => {
+    const origin = graphOrigin.current
+    if (graphOpen || !origin) return
+    const target = origin.isConnected ? origin : document.querySelector<HTMLButtonElement>('header button[aria-label="Graph"]')
+    target?.focus({ preventScroll: true })
+    graphOrigin.current = null
+  }, [graphOpen])
+  const graphOverlay = graphOpen && (narrowViewport || fullscreen)
+  const graphIds = useMemo(() => new Set(answerGraph.base?.nodes.map(node => node.id)), [answerGraph.base])
+  const needsProvider = hosted && !providerReady && authPhase === 'ready'
+  const populated = hasMaterials || graphIds.size > 0 || suggestions.length > 0
+  const composer = <QueryInput
+    onSubmit={handleQuery}
+    options={querySettings}
+    onOptionsChange={setQuerySettings}
+    loading={loading || !isReady}
+  />
+
+  function renderReadingStart() {
+    if (needsProvider) return <>
+      <h1>Connect your AI provider</h1>
+      <p>Your key stays in this tab. Connect to ask questions about your materials.</p>
+      <button className="primary-action" onClick={() => setSettingsOpen(true)}>Connect AI</button>
+    </>
+    if (!isReady || (isGraphLoading && !populated)) {
+      return <p role="status">{workspace.error ? 'Knowledge base unavailable.' : 'Opening your knowledge base…'}</p>
+    }
+    if (!populated && !graphError) return <>
+      <h1>Start your knowledge base</h1>
+      <p>Add your notes, slides or readings. Ask a question and follow the citations back to the original passages.</p>
+      <button className="primary-action" onClick={() => setUploadOpen(true)}>Add your first materials</button>
+    </>
+    return <>
+      <h1>Ask about your materials</h1>
+      {composer}
+      {suggestions.length > 0 && <ul className="reading-suggestions" aria-label="Suggested questions">
+        {[...new Set(suggestions)].slice(0, 2).map(question => (
+          <li key={question}>
+            <button onClick={() => handleQuery(question)}>
+              {question}
+              <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4"><path d="M3.5 12.5 12 4m-7 0h7v7" /></svg>
+            </button>
+          </li>
+        ))}
+      </ul>}
+    </>
+  }
+
   return (
-    <div className={`lumin-shell flex h-screen overflow-hidden transition-colors duration-200 ${
-      isDark ? 'bg-slate-950 text-slate-200' : 'bg-[var(--lumin-background)] text-slate-800'
-    }`}>
-      {/* Sidebar — Graph Panel */}
-      <aside
-        aria-hidden={!sidebarOpen && !fullscreen}
-        inert={!sidebarOpen && !fullscreen}
-        className={`lumin-graph-sidebar flex flex-col overflow-hidden ${isDark ? 'bg-slate-900' : 'bg-[var(--lumin-paper-soft)]'} ${fullscreen
-          ? `fixed inset-0 z-50 w-screen ${isDark ? 'border-slate-800' : 'border-[var(--lumin-border)]'}`
-          : `border-r transition-all duration-300 shrink-0 ${isDark ? 'border-slate-800' : 'border-[var(--lumin-border)]'} ${
-              sidebarOpen ? `${maximized ? 'w-[55vw]' : 'w-80 xl:w-96'} max-md:fixed max-md:inset-0 max-md:z-50 max-md:w-screen` : 'w-0'
-            }`
-        }`}
-      >
-        <div className={`flex-1 overflow-hidden flex flex-col ${
-          fullscreen ? 'min-w-full' : maximized ? 'min-w-[55vw]' : 'min-w-80 xl:min-w-96'
-        } max-md:min-w-0 max-md:w-full`}>
-          <div className="md:hidden px-3 py-2 flex justify-between items-center border-b border-slate-500/20 text-xs"><span>Knowledge graph</span><button aria-label="Close graph" onClick={() => { setSidebarOpen(false); setFullscreen(false) }} className="px-2 py-1 rounded-lg border border-slate-500/30">Close ×</button></div>
-          {isReady && isGraphLoading && (
-            <div className={`flex items-center justify-center gap-2 px-3 py-1.5 text-xs border-b ${
-              isDark
-                ? 'text-slate-500 border-slate-800 bg-slate-900/40'
-                : 'text-slate-400 border-[var(--lumin-border)] bg-[var(--lumin-background)]/40'
-            }`}>
-              <div className={`w-3 h-3 border border-t-indigo-400 rounded-full animate-spin ${
-                isDark ? 'border-slate-600' : 'border-slate-300'
-              }`} />
-              Loading graph…
-            </div>
-          )}
-          <Suspense fallback={<div className="flex-1 flex items-center justify-center text-xs text-slate-500">Loading graph…</div>}>
+    <div className="lumin-shell">
+      <div inert={graphOverlay} className="workspace-top">
+        <WorkspaceToolbar
+          disabled={!isReady}
+          canLeaveFailedSelection={workspace.canLeaveFailedSelection && !clearing}
+          onSettings={() => setSettingsOpen(true)}
+          onAddMaterials={() => setUploadOpen(true)}
+          onToggleGraph={() => graphOpen ? closeGraph() : openGraph('full')}
+          graphOpen={graphOpen}
+          onClearConversation={clearChat}
+          onClearKnowledgeBase={() => setClearDataOpen(true)}
+          onDisconnect={tokenRequired && isReady ? handleDisconnect : undefined}
+        />
+        {workspace.error && <div role="alert" className="workspace-notice">{workspace.error}<button onClick={workspace.retry}>Retry workspace restore</button></div>}
+        {storageError && <div role="alert" className="workspace-notice">{storageError}<button onClick={() => setStorageError(null)}>Dismiss</button></div>}
+        {graphError && <div role="alert" className="workspace-notice">Could not load the graph. {graphError}<button onClick={() => loadGraph()}>Retry graph</button></div>}
+        {ingestJob && <div role={ingestJob.failed ? 'alert' : 'status'} className="workspace-notice">{ingestJob.stage}</div>}
+      </div>
+
+      <div className={`reading-layout${activeSource ? ' reading-layout--source' : ''}`}>
+        <main className="reading-main" aria-label="Conversation" inert={graphOverlay}>
+          <div className="reading-feed" ref={feedRef} tabIndex={-1}>
+            {messages.length === 0 ? (
+              <div className="reading-start">{renderReadingStart()}</div>
+            ) : (
+              <div className="reading-thread">
+                {exchanges.map((turn, index) => <div className="reading-exchange" key={turn[0].id}>
+                  {turn.map(message => {
+                    const hops = answerGraph.traces.get(message.id)
+                    return <div id={`turn-${message.id}`} key={message.id} className={`reading-turn reading-turn--${message.role}`}>
+                      <MessageBubble message={message} onViewGraph={hops?.some(id => graphIds.has(id)) ? () => openGraph('subgraph', message.id) : undefined} />
+                    </div>
+                  })}
+                  {loading && index === exchanges.length - 1 && <p role="status" className="reading-status">Searching your materials…</p>}
+                </div>)}
+              </div>
+            )}
+          </div>
+          {messages.length > 0 && <div className="reading-composer"><div className="reading-composer-inner">{composer}</div></div>}
+        </main>
+
+        {graphOpen && <aside aria-label="Knowledge graph" className={`graph-inspector${maximized ? ' graph-inspector--wide' : ''}${fullscreen ? ' graph-inspector--full' : ''}`}>
+          {isGraphLoading && <p className="reading-status" role="status">Loading graph…</p>}
+          <Suspense fallback={<p className="reading-status" role="status">Opening graph…</p>}>
             <GraphPanel
+              key={workspaceId}
               graph={graph}
+              scope={graphScope}
+              onScopeChange={scope => {
+                setGraphScope(scope)
+                if (scope === 'subgraph' && !selectedNode?.highlighted) setSelectedNodeId(null)
+              }}
+              onClose={closeGraph}
               onNodeClick={handleNodeClick}
               selectedNodeId={selectedNode?.id ?? null}
-              active={!activeSource && (sidebarOpen || fullscreen)}
+              active={!activeSource}
               maximized={maximized}
-              onMaximize={() => setMaximized((v) => !v)}
+              onMaximize={() => setMaximized(value => !value)}
               fullscreen={fullscreen}
-              onFullscreen={() => setFullscreen((v) => !v)}
+              onFullscreen={() => setFullscreen(value => !value)}
               editMode={editMode && isReady}
               onEditModeChange={setEditMode}
               onAddNode={handleAddNode}
-              onDeleteNode={handleDeleteNode}
               onConnectNodes={handleConnectNodes}
-              onViewDetails={(id) => {
-                if (graph.nodes.some((n) => n.id === id)) {
-                  setSelectedNodeId(id)
-                  setTimeout(() => nodeDetailRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 50)
-                }
+              onViewDetails={id => {
+                setSelectedNodeId(id)
+                window.requestAnimationFrame(() => nodeDetailRef.current?.focus({ preventScroll: true }))
               }}
             />
           </Suspense>
-          {selectedNode && (
-            <div ref={nodeDetailRef}>
+          {selectedNode && <div ref={nodeDetailRef} className="graph-node-inspector" tabIndex={-1} aria-label={selectedNode.name}>
             <NodeDetailPanel
               key={selectedNode.id}
               node={selectedNode}
@@ -742,248 +869,27 @@ export default function App() {
               onDeleteEdge={handleDeleteEdge}
               onUpdateNode={handleUpdateNode}
             />
-            </div>
-          )}
-        </div>
-      </aside>
+          </div>}
+        </aside>}
+      </div>
 
-      {/* Main — Chat */}
-      <main className="lumin-main flex flex-col flex-1 min-w-0">
-        {/* Header */}
-        <header className={`lumin-header flex flex-wrap sm:flex-nowrap items-center gap-3 px-4 py-3 border-b backdrop-blur shrink-0 ${
-          isDark
-            ? 'border-slate-800 bg-slate-900/60'
-            : 'border-[var(--lumin-border)] bg-white/80'
-        }`}>
-            <button
-              onClick={() => setSidebarOpen((v) => !v)}
-              className={`transition-colors p-1 rounded ${
-                isDark ? 'text-slate-500 hover:text-slate-300' : 'text-slate-400 hover:text-slate-600'
-              }`}
-              title={sidebarOpen ? 'Hide graph' : 'Show graph'}
-            >
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="w-5 h-5">
-                <rect x="3" y="3" width="7" height="18" rx="1" />
-                <path d="M14 3h7M14 12h7M14 21h7" strokeLinecap="round" />
-              </svg>
-            </button>
-
-          <div className="flex items-center gap-2">
-            <BrandMark size="small" />
-            <div>
-              <span className={`lumin-brand-name font-semibold text-sm ${isDark ? 'text-white' : 'text-slate-900'}`}>LuminRAG</span>
-              <span className={`lumin-brand-caption ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>A little space to learn</span>
-            </div>
-          </div>
-
-          <div className="ml-auto flex items-center gap-2">
-            {ingestJob && (
-              <span className={`text-xs flex items-center gap-1.5 ${
-                ingestJob.failed
-                  ? (isDark ? 'text-red-400' : 'text-red-500')
-                  : (isDark ? 'text-indigo-400' : 'text-indigo-600')
-              }`}>
-                {!ingestJob.failed && (
-                  <div className={`w-3 h-3 border border-t-indigo-400 rounded-full animate-spin ${isDark ? 'border-slate-600' : 'border-slate-300'}`} />
-                )}
-                {ingestJob.stage}
-              </span>
-            )}
-            {!ingestJob && (
-              <span className={`text-xs ${isDark ? 'text-slate-600' : 'text-slate-400'}`}>
-                {graph.nodes.filter((n) => n.highlighted).length > 0
-                  ? `${graph.nodes.filter((n) => n.highlighted).length} nodes highlighted`
-                  : 'No active trace'}
-              </span>
-            )}
-
-            {/* Theme toggle */}
-            <button
-              onClick={toggleTheme}
-              className={`w-8 h-8 rounded-lg flex items-center justify-center transition-colors ${
-                isDark
-                  ? 'text-slate-400 hover:text-slate-200 border border-slate-700 hover:border-slate-600'
-                  : 'text-slate-500 hover:text-slate-700 border border-slate-300 hover:border-slate-400 bg-white'
-              }`}
-              title={isDark ? 'Switch to light mode' : 'Switch to dark mode'}
-            >
-              {isDark ? (
-                /* Sun icon */
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="w-4 h-4">
-                  <circle cx="12" cy="12" r="4" />
-                  <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" strokeLinecap="round" />
-                </svg>
-              ) : (
-                /* Moon icon */
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="w-4 h-4">
-                  <path d="M21 12.79A9 9 0 1111.21 3 7 7 0 0021 12.79z" strokeLinecap="round" strokeLinejoin="round" />
-                </svg>
-              )}
-            </button>
-
-            {tokenRequired && isReady && (
-              <button
-                onClick={handleDisconnect}
-                className={`text-xs border px-2.5 py-1 rounded-lg transition-colors ${
-                  isDark
-                    ? 'text-slate-500 hover:text-slate-300 border-slate-700 hover:border-slate-600'
-                    : 'text-slate-500 hover:text-slate-700 border-slate-300 hover:border-slate-400 bg-white hover:bg-slate-50'
-                }`}
-                title="End this session"
-              >
-                Disconnect
-              </button>
-            )}
-
-            <button
-              onClick={() => setClearDataOpen(true)}
-              disabled={clearing || !isReady}
-              className={`text-xs border px-2.5 py-1 rounded-lg transition-colors flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed ${
-                isDark
-                  ? 'text-red-500 hover:text-red-300 border-red-900 hover:border-red-700'
-                  : 'text-red-500 hover:text-red-600 border-red-200 hover:border-red-400 bg-red-50 hover:bg-red-100'
-              }`}
-              title="Clear all data"
-            >
-              {clearing ? (
-                <div className="w-3.5 h-3.5 border border-red-500/30 border-t-red-400 rounded-full animate-spin" />
-              ) : (
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="w-3.5 h-3.5">
-                  <polyline points="3 6 5 6 21 6" strokeLinecap="round" />
-                  <path d="M19 6l-1 14a2 2 0 01-2 2H8a2 2 0 01-2-2L5 6" strokeLinecap="round" />
-                  <path d="M10 11v6M14 11v6" strokeLinecap="round" />
-                  <path d="M9 6V4a1 1 0 011-1h4a1 1 0 011 1v2" strokeLinecap="round" />
-                </svg>
-              )}
-              Clear Data
-            </button>
-            <button
-              onClick={() => setUploadOpen(true)}
-              disabled={!isReady}
-              className={`text-xs border px-2.5 py-1 rounded-lg transition-colors flex items-center gap-1.5 ${
-                isDark
-                  ? 'text-slate-400 hover:text-slate-200 border-slate-700 hover:border-indigo-600'
-                  : 'text-slate-600 hover:text-slate-800 border-slate-300 hover:border-indigo-400 bg-white hover:bg-indigo-50'
-              }`}
-              title="Upload course content"
-            >
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="w-3.5 h-3.5">
-                <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4M17 8l-5-5-5 5M12 3v12" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
-              Upload
-            </button>
-            <button
-              onClick={clearChat}
-              className={`text-xs border px-2.5 py-1 rounded-lg transition-colors ${
-                isDark
-                  ? 'text-slate-500 hover:text-slate-300 border-slate-700 hover:border-slate-600'
-                  : 'text-slate-500 hover:text-slate-700 border-slate-300 hover:border-slate-400 bg-white hover:bg-slate-50'
-              }`}
-            >
-              Clear
-            </button>
-          </div>
-        </header>
-
-        <WorkspaceToolbar disabled={!canConnect || workspaceLoading || clearing} onSettings={() => setSettingsOpen(true)} />
-        {storageError && <div role="alert" className="text-xs text-red-500 px-4 py-2 border-b border-red-500/20">{storageError}<button onClick={() => setStorageError(null)} className="ml-3">Dismiss</button></div>}
-        {/* Messages */}
-        <div className="lumin-chat-feed flex-1 overflow-y-auto px-4 py-6 space-y-6">
-          {messages.length === 0 && (
-            <div className="lumin-welcome">
-              <div className="lumin-welcome-art" aria-hidden="true"><span className="lumin-welcome-spark">✿</span><span className="lumin-welcome-spark">✦</span><BrandMark size="large" /></div>
-              <div><p className="lumin-eyebrow">A little curiosity goes a long way</p><h1>Welcome to your study nook</h1></div>
-              <p className="lumin-welcome-copy">Bring your course material, ask a question, and watch the ideas connect. One small discovery at a time.</p>
-              <button className="lumin-welcome-action" disabled={!isReady} onClick={() => setUploadOpen(true)}>Add your first materials</button>
-              <div className="lumin-welcome-tags"><span>Notes &amp; books</span><span>Connected ideas</span><span>Your own pace</span></div>
-              {suggestions.length > 0 && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 w-full max-w-lg mt-2">
-                  {suggestions.slice(0, 4).map((q) => (
-                    <button
-                      key={q}
-                      onClick={() => handleQuery(q)}
-                      className={`lumin-suggestion text-left text-xs border rounded-xl p-3 transition-all ${
-                        isDark
-                          ? 'text-slate-400 border-slate-700 hover:border-indigo-600 hover:text-slate-200 bg-slate-800/50 hover:bg-slate-800'
-                          : 'text-slate-600 border-slate-200 hover:border-indigo-300 hover:text-slate-800 bg-white hover:bg-indigo-50/50 shadow-sm'
-                      }`}
-                    >
-                      {q}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-
-          {messages.map((msg) => (
-            <MessageBubble key={msg.id} message={msg} />
-          ))}
-
-          {loading && (
-            <div className="flex items-start gap-3">
-              <BrandMark size="small" />
-              <div className={`rounded-2xl rounded-tl-sm border px-4 py-3 ${
-                isDark ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-200 shadow-sm'
-              }`}>
-                <div className="flex gap-1.5 items-center h-5">
-                  <div className="w-1.5 h-1.5 bg-indigo-400 rounded-full animate-bounce" style={{ animationDelay: '0ms' }} />
-                  <div className="w-1.5 h-1.5 bg-indigo-400 rounded-full animate-bounce" style={{ animationDelay: '150ms' }} />
-                  <div className="w-1.5 h-1.5 bg-indigo-400 rounded-full animate-bounce" style={{ animationDelay: '300ms' }} />
-                </div>
-              </div>
-            </div>
-          )}
-
-          <div ref={messagesEndRef} />
-        </div>
-
-        {/* Input */}
-        <div className={`lumin-composer-dock px-4 pb-4 pt-2 border-t backdrop-blur shrink-0 ${
-          isDark ? 'border-slate-800 bg-slate-900/60' : 'border-[var(--lumin-border)] bg-white/80'
-        }`}>
-          <div className="max-w-3xl mx-auto">
-            <QueryInput onSubmit={handleQuery} options={querySettings} onOptionsChange={setQuerySettings} loading={loading || !isReady || clearing} onFirstKeystroke={handleFirstKeystroke} suggestions={suggestions} />
-          </div>
-        </div>
-      </main>
-
-      {uploadOpen && (
-        <UploadModal
-          onClose={closeUpload}
-          onJobStarted={handleJobStarted}
-        />
-      )}
-
+      {uploadOpen && <UploadModal onClose={closeUpload} onJobStarted={handleJobStarted} />}
       {(authPhase === 'locked' || authPhase === 'error') && (
-        <AccessGate
-          isDark={isDark}
-          statusError={authPhase === 'error' ? authError : null}
-          onRetryStatus={retryConnect}
-          onAuthenticated={() => setAuthPhase('ready')}
-        />
+        <AccessGate statusError={authPhase === 'error' ? authError : null}
+          onRetryStatus={retryConnect} onAuthenticated={() => setAuthPhase('ready')} />
       )}
-
-      {(settingsOpen || hosted && !providerReady && authPhase === 'ready') && <SettingsModal hosted={hosted} required={hosted && !providerReady} onClose={() => { setSettingsOpen(false); setProviderReady(!!getLlmSettings().key) }} />}
-      {activeSource && <Suspense fallback={<div role="status" className="fixed inset-0 z-[90] flex items-center justify-center bg-black/60 text-white">Opening source…</div>}><SourceViewer key={activeSource.id} chunk={activeSource} onClose={() => setActiveSource(null)} /></Suspense>}
-      {clearDataOpen && <div className="fixed inset-0 z-[80] bg-black/60 flex items-center justify-center p-4"><div role="alertdialog" aria-modal="true" aria-labelledby="clear-data-title" className={`max-w-sm w-full p-5 rounded-2xl border space-y-3 ${isDark ? 'bg-slate-900 border-slate-700' : 'bg-white border-slate-200'}`}><h2 id="clear-data-title" className="font-semibold">Clear this knowledge base?</h2><p className="text-sm text-slate-500">This removes its materials, graph, original files and chats from this browser and its server cache. Export a .lumin backup first if you want to keep them.</p><div className="flex justify-end gap-3 text-sm"><button onClick={() => setClearDataOpen(false)}>Cancel</button><button onClick={handleClearData} className="text-red-500">Clear knowledge base</button></div></div></div>}
-
-      {wakingUp && (
-        <div className={`fixed inset-0 z-50 flex flex-col items-center justify-center backdrop-blur gap-4 ${
-          isDark ? 'bg-slate-950/90' : 'bg-[var(--lumin-background)]/90'
-        }`}>
-          <BrandMark size="medium" />
-          <div className={`flex items-center gap-2 text-sm font-medium ${isDark ? 'text-slate-300' : 'text-slate-600'}`}>
-            <div className={`w-4 h-4 border-2 border-t-indigo-400 rounded-full animate-spin ${
-              isDark ? 'border-slate-600' : 'border-slate-300'
-            }`} />
-            Waking up the server…
-          </div>
-          <p className={`text-xs ${isDark ? 'text-slate-600' : 'text-slate-400'}`}>
-            This can take up to 60 seconds on first load.
-          </p>
-        </div>
-      )}
+      {settingsOpen && <SettingsModal hosted={hosted} required={needsProvider} onClose={() => setSettingsOpen(false)} />}
+      {activeSource && <Suspense fallback={<div role="status" className="source-loading">Opening source…</div>}>
+        <SourceViewer key={activeSource.id} chunk={activeSource} onClose={() => setActiveSource(null)} />
+      </Suspense>}
+      {clearDataOpen && <Modal onClose={() => setClearDataOpen(false)} labelledBy="clear-data-title" alert>
+        <h2 id="clear-data-title">Clear this knowledge base?</h2>
+        <p>This removes its materials, graph, original files and chats from this browser and its server cache. Export a .lumin backup first if you want to keep them.</p>
+        <div className="dialog-actions"><button autoFocus onClick={() => setClearDataOpen(false)}>Cancel</button><button className="danger-action" onClick={handleClearData}>Clear knowledge base</button></div>
+      </Modal>}
+      {wakingUp && <div className="connection-screen" role="status">
+        <BrandMark size="medium" /><h2>Waking up the server…</h2><p>The first connection can take up to a minute.</p>
+      </div>}
     </div>
   )
 }

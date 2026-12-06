@@ -1,13 +1,13 @@
-import ReactMarkdown from 'react-markdown'
+import { createContext, useContext, type ComponentProps } from 'react'
+import ReactMarkdown, { type Components, type Options } from 'react-markdown'
 import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
-import { useTheme } from '../theme'
 import { trustedMarkdownImageUrl } from '../utils/source'
 
 export interface RichTextProps {
   text: string
   className?: string
-  onCitationClick?: (n: number) => void
+  citations?: { indices: ReadonlySet<number>; open: (index: number) => void }
 }
 
 // LLMs frequently emit custom operator names that are not KaTeX built-ins.
@@ -40,45 +40,61 @@ function sanitizeMath(text: string): string {
   return out
 }
 
-export function RichText({ text, className, onCitationClick }: RichTextProps) {
-  const { theme } = useTheme()
-  const isDark = theme === 'dark'
+const CitationsContext = createContext<RichTextProps['citations']>(undefined)
 
+function MarkdownLink({ href, children, title }: ComponentProps<'a'>) {
+  const citations = useContext(CitationsContext)
+  const match = href?.match(/^#citation-(\d+)$/)
+  if (!match || !citations) {
+    return <a href={href} target="_blank" rel="noreferrer" title={title}>{children}</a>
+  }
+
+  const number = Number(match[1])
+  const index = number - 1
+  if (!citations.indices.has(index)) return <>{children}</>
+  return (
+    <button
+      type="button"
+      onClick={event => {
+        event.currentTarget.focus({ preventScroll: true })
+        citations.open(index)
+      }}
+      title={`Jump to source [${number}]`}
+      aria-label={`Open source ${number} citation details`}
+      aria-haspopup="dialog"
+      className="reader-citation"
+    >
+      [{number}]
+    </button>
+  )
+}
+
+const MARKDOWN_COMPONENTS: Components = {
+  img: ({ src, alt }) => {
+    const trusted = trustedMarkdownImageUrl(typeof src === 'string' ? src : undefined)
+    return trusted ? <img src={trusted} alt={alt ?? ''} loading="lazy" /> : <span>{alt ?? ''}</span>
+  },
+  a: MarkdownLink,
+}
+
+const REMARK_PLUGINS = [remarkMath]
+const REHYPE_PLUGINS: Options['rehypePlugins'] = [
+  [rehypeKatex, { throwOnError: false, strict: false }],
+]
+
+export function RichText({ text, className, citations }: RichTextProps) {
   if (!text) return null
   return (
-    <div className={className}>
-      <ReactMarkdown
-        remarkPlugins={[remarkMath]}
-        rehypePlugins={[[rehypeKatex, { throwOnError: false, strict: false }]]}
-        components={{
-          img: ({ src, alt }) => {
-            const trusted = trustedMarkdownImageUrl(typeof src === 'string' ? src : undefined)
-            return trusted ? <img src={trusted} alt={alt ?? ''} loading="lazy" /> : <span>{alt ?? ''}</span>
-          },
-          a: ({ href, children, ...props }) => {
-            const citMatch = href?.match(/^#citation-(\d+)$/)
-            if (citMatch && onCitationClick) {
-              const n = parseInt(citMatch[1], 10)
-              return (
-                <button
-                  onClick={() => onCitationClick(n)}
-                  title={`Jump to source [${n}]`}
-                  className={`inline font-mono text-xs px-1 py-0.5 rounded border align-baseline transition-colors cursor-pointer ${
-                    isDark
-                      ? 'border-indigo-600 text-indigo-400 hover:bg-indigo-900/40 hover:text-indigo-300'
-                      : 'border-indigo-300 text-indigo-600 hover:bg-indigo-50 hover:text-indigo-800'
-                  }`}
-                >
-                  [{n}]
-                </button>
-              )
-            }
-            return <a href={href} target="_blank" rel="noreferrer" {...props}>{children}</a>
-          },
-        }}
-      >
-        {sanitizeMath(text)}
-      </ReactMarkdown>
-    </div>
+    <CitationsContext.Provider value={citations}>
+      <div className={className}>
+        <ReactMarkdown
+          remarkPlugins={REMARK_PLUGINS}
+          rehypePlugins={REHYPE_PLUGINS}
+          components={MARKDOWN_COMPONENTS}
+        >
+          {sanitizeMath(text)}
+        </ReactMarkdown>
+      </div>
+    </CitationsContext.Provider>
   )
 }

@@ -1,4 +1,4 @@
-import { activeWorkspaceId, cachedAssetUrl, initializeStorage } from '../storage/db'
+import { activeWorkspaceId, cachedAssetUrl, initializeStorage, workspaceGeneration } from '../storage/db'
 import { llmHeaders, loadLlmSettings } from './settings'
 
 /**
@@ -45,11 +45,18 @@ export class ApiError extends Error {
   readonly status: number
   readonly detail: string
 
-  constructor(status: number, detail: string) {
+  readonly code?: string
+
+  constructor(status: number, detail: string, code?: string) {
     super(detail ? `${detail} (HTTP ${status})` : `Request failed (HTTP ${status})`)
     this.name = 'ApiError'
     this.status = status
     this.detail = detail
+    this.code = code
+  }
+
+  get workspaceNotLoaded(): boolean {
+    return this.status === 409 && this.code === 'workspace_not_loaded'
   }
 }
 
@@ -65,29 +72,28 @@ export function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e)
 }
 
-/** Extract a readable message from an error response (FastAPI `detail`, plain text, or status text). */
+/** Preserve both FastAPI's human-readable detail and the workspace protocol code. */
+async function readApiError(res: Response): Promise<ApiError> {
+  const text = await res.text().catch(() => '')
+  let detail = text.trim() || res.statusText
+  let code: string | undefined
+  try {
+    const body = JSON.parse(text)
+    if (typeof body?.detail === 'string') detail = body.detail
+    else if (typeof body?.detail?.message === 'string') detail = body.detail.message
+    else if (Array.isArray(body?.detail)) detail = body.detail.map((item: { msg?: unknown }) => String(item?.msg ?? item)).join('; ')
+    const reported = body?.code ?? body?.detail?.code
+    if (typeof reported === 'string') code = reported
+    // Older servers sent just this JSON detail. An explicit conflict code always takes precedence.
+    else if (body?.detail === 'Restore this knowledge base from your browser.' && !Object.hasOwn(body, 'code')) code = 'workspace_not_loaded'
+  } catch {
+    // A proxy may return plain text.
+  }
+  return new ApiError(res.status, detail, code)
+}
+
 export async function readErrorDetail(res: Response): Promise<string> {
-  let text = ''
-  try {
-    text = await res.text()
-  } catch {
-    return res.statusText
-  }
-  try {
-    const body: unknown = JSON.parse(text)
-    if (body && typeof body === 'object' && 'detail' in body) {
-      const { detail } = body as { detail: unknown }
-      if (typeof detail === 'string') return detail
-      if (Array.isArray(detail)) {
-        return detail
-          .map((d) => (d && typeof d === 'object' && 'msg' in d ? String((d as { msg: unknown }).msg) : String(d)))
-          .join('; ')
-      }
-    }
-  } catch {
-    // not JSON — fall through to raw text
-  }
-  return text.trim() || res.statusText
+  return (await readApiError(res)).detail
 }
 
 // ---------------------------------------------------------------------------
@@ -139,6 +145,7 @@ export function assertSecureCredentialTransport(path: string): void {
 /** fetch() against the backend with cookie credentials. Resolves for any HTTP status. */
 export async function apiFetch(path: string, options: ApiFetchOptions = {}): Promise<Response> {
   const requestedWorkspace = options.workspaceId ?? activeWorkspaceId()
+  const requestedGeneration = requestedWorkspace ? workspaceGeneration(requestedWorkspace) : undefined
   if (typeof indexedDB !== 'undefined') await Promise.all([initializeStorage(), loadLlmSettings()])
   const { json, skipAuthCheck = false, skipHydrate = false, workspaceId = requestedWorkspace || activeWorkspaceId(), headers, ...init } = options
   const finalHeaders = new Headers(headers)
@@ -154,12 +161,17 @@ export async function apiFetch(path: string, options: ApiFetchOptions = {}): Pro
     finalHeaders.set('Content-Type', 'application/json')
     init.body = JSON.stringify(json)
   }
+  const generation = requestedGeneration ?? workspaceGeneration(workspaceId)
+  const assertCurrent = () => {
+    if (init.signal?.aborted || workspaceGeneration(workspaceId) !== generation) throw new DOMException('Workspace changed', 'AbortError')
+  }
+  assertCurrent()
   let res = await fetch(apiUrl(path), { ...init, headers: finalHeaders, credentials: 'include' })
   if (res.status === 409 && !skipHydrate && hydrateWorkspace) {
-    const data = await res.clone().json().catch(() => null)
-    if (data?.code === 'workspace_not_loaded' || data?.detail?.code === 'workspace_not_loaded') {
+    if ((await readApiError(res.clone())).workspaceNotLoaded) {
+      assertCurrent()
       await hydrateWorkspace(workspaceId)
-      if (init.signal?.aborted) throw new DOMException('Cancelled', 'AbortError')
+      assertCurrent()
       res = await fetch(apiUrl(path), { ...init, headers: finalHeaders, credentials: 'include' })
     }
   }
@@ -175,7 +187,7 @@ export async function apiFetch(path: string, options: ApiFetchOptions = {}): Pro
 /** apiFetch + throw ApiError on non-2xx. */
 export async function apiRequest(path: string, options: ApiFetchOptions = {}): Promise<Response> {
   const res = await apiFetch(path, options)
-  if (!res.ok) throw new ApiError(res.status, await readErrorDetail(res))
+  if (!res.ok) throw await readApiError(res)
   return res
 }
 

@@ -1,18 +1,16 @@
 import type { Theme } from '../theme'
 
-/** Retain a saved choice; new study nooks begin in warm daylight. */
 export function initialTheme(): Theme {
   try {
-    const saved = localStorage.getItem('lumin-theme')
-    return saved === 'dark' || saved === 'light' ? saved : 'light'
+    return localStorage.getItem('lumin-theme') === 'dark' ? 'dark' : 'light'
   } catch { return 'light' }
 }
 
 const GRAPH_FALLBACKS: Record<string, string> = {
-  topic: '#66884b', subtopic: '#b17a59', content: '#578a78', note: '#a97d2d',
-  'path-day': '#a5573e', 'path-night': '#e0ad77', 'label-day': '#3b5033', 'label-night': '#e9e8cf',
-  'edge-day': '#7c8964', 'edge-night': '#8b9d76', 'stage-day': '#f7f3e4', 'stage-night': '#24382b',
-  'backdrop-day': '#fffaf0', 'backdrop-night': '#314a34',
+  topic: '#5a8065', subtopic: '#80866b', content: '#728a8d', note: '#a18768',
+  'path-day': '#275f3f', 'path-night': '#badbc2', 'label-day': '#242c27', 'label-night': '#edf0ea',
+  'edge-day': '#8e9991', 'edge-night': '#858f88', 'stage-day': '#f2f3ef', 'stage-night': '#222823',
+  'backdrop-day': '#fbfaf7', 'backdrop-night': '#1c211e',
 }
 
 /** Canvas cannot resolve CSS custom properties itself, so resolve our shared tokens once. */

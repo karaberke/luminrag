@@ -1,10 +1,10 @@
 {
   "name": "LuminRAG",
   "short_name": "LuminRAG",
-  "description": "Your cozy study nook for connected ideas.",
+  "description": "Read and explore your knowledge base.",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#f4eedc",
-  "theme_color": "#466c38",
+  "background_color": "#fbfaf7",
+  "theme_color": "#fbfaf7",
   "icons": [{ "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
 }

@@ -21,6 +21,7 @@ db.version(1).stores({
 })
 
 export const ACTIVE_WORKSPACE_KEY = 'lumin-workspace'
+const UNRESTORED_SELECTION_KEY = 'lumin-unrestored-workspace'
 let activeId = ''
 let initialization: Promise<void> | undefined
 const sourceUrls = new Map<string, string>()
@@ -64,7 +65,7 @@ export async function initializeStorage(): Promise<void> {
     await preloadSources()
     try { persistentStorage = await navigator.storage?.persisted?.() ?? false } catch { persistentStorage = false }
     window.dispatchEvent(new Event('lumin-storage-status'))
-  })()
+  })().catch((error) => { initialization = undefined; throw error })
   return initialization
 }
 
@@ -74,12 +75,30 @@ export async function createWorkspace(name: string): Promise<WorkspaceRecord> {
   return workspace
 }
 
-export async function selectWorkspace(id: string): Promise<void> {
+export function selectionNeedsRestore(id: string): boolean {
+  return localStorage.getItem(UNRESTORED_SELECTION_KEY) === id
+}
+
+export function confirmWorkspaceSelection(id: string): void {
+  if (selectionNeedsRestore(id)) localStorage.removeItem(UNRESTORED_SELECTION_KEY)
+}
+
+export async function selectWorkspace(id: string, needsRestore = false): Promise<void> {
   if (!await db.workspaces.get(id)) throw new Error('Knowledge base not found on this device.')
-  if (id !== activeId) clearUrls()
+  const sources = await readSourceUrls(id)
+  try {
+    if (needsRestore) localStorage.setItem(UNRESTORED_SELECTION_KEY, id)
+    localStorage.setItem(ACTIVE_WORKSPACE_KEY, id)
+  } catch (error) {
+    for (const { url } of sources) URL.revokeObjectURL(url)
+    throw error
+  }
+  if (id !== activeId) {
+    generations.set(activeId, workspaceGeneration(activeId) + 1)
+    clearUrls()
+  }
   activeId = id
-  localStorage.setItem(ACTIVE_WORKSPACE_KEY, id)
-  await preloadSources()
+  publishSourceUrls(sources)
   window.dispatchEvent(new CustomEvent('lumin-workspace-changed', { detail: id }))
 }
 
@@ -96,18 +115,34 @@ function clearUrls(): void {
   passages.clear()
 }
 
-export async function preloadSources(workspaceId = activeId): Promise<void> {
+async function readSourceUrls(workspaceId: string) {
   const files = await db.rawFiles.where('workspaceId').equals(workspaceId).toArray()
-  if (workspaceId !== activeId) return
-  clearSourceUrls()
-  for (const record of files) {
-    const safeBlob = safeSourceBlob(record.name, record.blob)
-    sourceUrls.set(record.source, URL.createObjectURL(safeBlob))
-    sourceNames.set(record.source, record.name)
-    sourceUrls.set(record.name, sourceUrls.get(record.source)!)
-    sourceUrls.set(record.name.replace(/\.[^.]+$/, ''), sourceUrls.get(record.source)!)
-    sourceUrls.set(record.source.replace(/[^\w.-]/g, '_'), sourceUrls.get(record.source)!)
+  const sources: Array<{ record: RawFileRecord; url: string }> = []
+  try {
+    for (const record of files) sources.push({ record, url: URL.createObjectURL(safeSourceBlob(record.name, record.blob)) })
+    return sources
+  } catch (error) {
+    for (const { url } of sources) URL.revokeObjectURL(url)
+    throw error
   }
+}
+
+function publishSourceUrls(sources: Array<{ record: RawFileRecord; url: string }>): void {
+  clearSourceUrls()
+  for (const { record, url } of sources) {
+    sourceUrls.set(record.source, url)
+    sourceNames.set(record.source, record.name)
+    sourceUrls.set(record.name, url)
+    sourceUrls.set(record.name.replace(/\.[^.]+$/, ''), url)
+    sourceUrls.set(record.source.replace(/[^\w.-]/g, '_'), url)
+  }
+}
+
+export async function preloadSources(workspaceId = activeId): Promise<void> {
+  const generation = workspaceGeneration(workspaceId)
+  const sources = await readSourceUrls(workspaceId)
+  if (workspaceId === activeId && generation === workspaceGeneration(workspaceId)) publishSourceUrls(sources)
+  else for (const { url } of sources) URL.revokeObjectURL(url)
 }
 
 export function cachedSourceUrl(source: string): string | undefined { return sourceUrls.get(source) }
@@ -117,6 +152,8 @@ export async function originalForEvidence(source: string, filename?: string | nu
   const original = await db.rawFiles.where('[workspaceId+source]').equals([workspaceId, source]).first()
   return original ?? (filename ? db.rawFiles.get(`${workspaceId}:${filename}`) : undefined)
 }
+/** Restoring a backup populates passages even when it omits original files. */
+export function hasCachedMaterials(): boolean { return passages.size > 0 || sourceNames.size > 0 }
 export function cachedPassage(id: string): CachedPassage | undefined { return passages.get(id) }
 export function cachePassages(jsonl: string): void {
   passages.clear()
@@ -209,27 +246,28 @@ export async function settleIngestOriginals(jobId: string, ingestedSourceIds: re
   const result = await db.transaction('rw', db.settings, db.rawFiles, db.workspaces, async () => {
     const pending = (await db.settings.get(id))?.value as PendingOriginals | undefined
     if (!pending) return 'missing' as const // Older jobs have no staged originals.
+    await db.settings.delete(id)
     const workspace = await db.workspaces.get(workspaceId)
-    const valid = pending.workspaceId === workspaceId && workspace && (workspace.generation ?? 0) === pending.generation
+    if (pending.workspaceId !== workspaceId || !workspace || (workspace.generation ?? 0) !== pending.generation) return 'discarded' as const
     const committed = new Set(ingestedSourceIds ?? [])
-    const candidateSources = new Set(pending.files.filter((file) => committed.has(file.source)).map((file) => file.source))
+    const candidates = pending.files.filter((file) => committed.has(file.source))
+    if (!candidates.length) return 'discarded' as const
+    const candidateSources = new Set(candidates.map((file) => file.source))
     const blocked = new Set(pending.blockedSources ?? [])
     // Old clients could admit overlapping jobs. Without publication ordering,
     // keep their existing originals rather than publish either ambiguous revision.
-    if (valid) for (const record of await db.settings.where('id').startsWith(`${PENDING_ORIGINALS_PREFIX}${workspaceId}:job:`).toArray()) {
+    for (const record of await db.settings.where('id').startsWith(`${PENDING_ORIGINALS_PREFIX}${workspaceId}:job:`).toArray()) {
       const other = record.value as PendingOriginals
-      if (record.id === id || other.generation !== pending.generation) continue
+      if (other.generation !== pending.generation) continue
       const overlaps = other.files.filter((file) => candidateSources.has(file.source)).map((file) => file.source)
       if (!overlaps.length) continue
       for (const source of overlaps) blocked.add(source)
       other.blockedSources = [...new Set([...(other.blockedSources ?? []), ...overlaps])]
       await db.settings.put({ ...record, value: other })
     }
-    const files = valid ? pending.files.filter((file) => committed.has(file.source) && !blocked.has(file.source)) : []
+    const files = candidates.filter((file) => !blocked.has(file.source))
     if (files.length) await db.rawFiles.bulkPut(files)
-    await db.settings.delete(id)
-    if (valid && pending.files.some((file) => blocked.has(file.source) && committed.has(file.source))) return 'ambiguous' as const
-    return files.length ? 'published' as const : 'discarded' as const
+    return files.length === candidates.length ? 'published' as const : 'ambiguous' as const
   })
   if ((result === 'published' || result === 'ambiguous') && workspaceId === activeId) {
     await preloadSources()
@@ -251,8 +289,13 @@ export async function sourceIdentity(filename: string): Promise<string> {
   return `${slug}_${suffix.slice(1).toLowerCase() || 'bin'}_${digest}`
 }
 
-export async function clearWorkspaceData(id = activeId): Promise<void> {
+export function invalidateWorkspaceCache(id: string): void {
   generations.set(id, workspaceGeneration(id) + 1)
+  if (id === activeId) clearUrls()
+}
+
+export async function clearWorkspaceData(id = activeId): Promise<void> {
+  invalidateWorkspaceCache(id)
   await db.transaction('rw', db.rawFiles, db.chats, db.workspaces, db.settings, async () => {
     const workspace = await db.workspaces.get(id)
     await db.rawFiles.where('workspaceId').equals(id).delete()

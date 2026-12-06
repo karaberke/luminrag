@@ -4,7 +4,12 @@ import { initialTheme } from './utils/appearance'
 
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const [theme, setTheme] = useState<Theme>(initialTheme)
-  useLayoutEffect(() => { document.documentElement.dataset.theme = theme }, [theme])
+  useLayoutEffect(() => {
+    const root = document.documentElement
+    root.dataset.theme = theme
+    const paper = window.getComputedStyle(root).getPropertyValue('--paper').trim()
+    if (paper) document.querySelector('meta[name="theme-color"]')?.setAttribute('content', paper)
+  }, [theme])
 
   const toggleTheme = () => {
     setTheme((t) => {

@@ -1,14 +1,4 @@
-"""
-LuminRAG Backend — FastAPI application.
-
-Wires together all pipeline stages and exposes three endpoints:
-  POST /api/query  — main QA pipeline
-  GET  /api/graph  — concept graph for frontend visualization
-  GET  /api/health — liveness check
-
-Run with:
-  python -m backend.main
-"""
+"""FastAPI application for LuminRAG ingestion, retrieval, and workspace management."""
 
 from __future__ import annotations
 
@@ -22,6 +12,8 @@ import time
 from types import SimpleNamespace
 import uuid
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, Callable, Literal
 
@@ -44,6 +36,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from backend.db.document_store import DocumentStore
+from backend.publication import RevisionUnavailable, WorkspacePublisher
 from backend.utils.associations import AssociationSupport
 from backend.utils.auth import (
     SESSION_COOKIE,
@@ -56,7 +49,6 @@ from backend.utils.auth import (
     tokens_match,
 )
 from backend.utils.state import (
-    bump_epoch,
     bump_revision,
     current_epoch,
     current_revision,
@@ -113,11 +105,7 @@ from backend.graph.graph_export import export_graph
 from backend.graph.illustration_worker import IllustrationScheduler, illustrations_dir
 from backend.graph.schema import (
     STRUCTURAL_RELATIONS,
-    ContentAttrs,
-    Illustration,
     ProposalBundle,
-    SubtopicAttrs,
-    TopicAttrs,
     make_key,
     normalise_relation_label,
 )
@@ -181,9 +169,20 @@ _workspace_manager: WorkspaceManager | None = None
 _STORAGE_UNAVAILABLE_DETAIL = "Storage recovery is incomplete. Restart the server after resolving the storage error."
 
 
+_requested_local_workspace: ContextVar[str | None] = ContextVar("requested_local_workspace", default=None)
+
+
 def _require_available_storage() -> None:
     if state.storage_error:
         raise HTTPException(status_code=503, detail=state.storage_error)
+    requested = _requested_local_workspace.get()
+    if requested is not None and state.store is not None:
+        owner = state.store.workspace_id()
+        if owner is not None and owner != requested:
+            raise HTTPException(409, {
+                "code": "workspace_inactive",
+                "message": "Another knowledge base is active on the server. Reload to open it before switching.",
+            })
 
 
 def _mark_storage_unavailable(reason: str) -> None:
@@ -194,17 +193,6 @@ def _mark_storage_unavailable(reason: str) -> None:
             state.illustration_worker.suspend()
         except Exception:
             logger.exception("Failed to suspend illustration work after a storage failure")
-
-
-def _publication_adoption_failure(outcome: PublicationOutcome, committed_message: str) -> RecoveryError | None:
-    if outcome.status == "committed":
-        message = f"{committed_message}, but the server needs to restart before using it."
-    elif outcome.status == "pending":
-        message = "Publication needs recovery; restart the server before using the materials."
-    else:
-        return None
-    _mark_storage_unavailable(message)
-    return RecoveryError(message)
 
 
 def _warm_ollama(config: dict) -> None:
@@ -401,6 +389,11 @@ async def _model_resources_busy(_request: Request, exc: ModelResourcesBusy):
     return JSONResponse({"detail": str(exc)}, status_code=503, headers={"Retry-After": "2"})
 
 
+@app.exception_handler(RevisionUnavailable)
+async def _revision_unavailable(_request: Request, exc: RevisionUnavailable):
+    return JSONResponse({"detail": str(exc)}, status_code=503)
+
+
 class _StorageAvailabilityMiddleware:
     def __init__(self, app):
         self.app = app
@@ -419,6 +412,18 @@ class _StorageAvailabilityMiddleware:
             )
             await response(scope, receive, send)
             return
+        if scope["type"] == "http" and data_route and not hosted_mode() and path not in {
+            "/api/workspace/status", "/api/workspace/import",
+        }:
+            requested = Request(scope).headers.get("X-Workspace-Id")
+            if requested is not None:
+                token = _requested_local_workspace.set(workspace_id(requested))
+                try:
+                    await asyncio.to_thread(_require_available_storage)
+                    await self.app(scope, receive, send)
+                finally:
+                    _requested_local_workspace.reset(token)
+                return
         await self.app(scope, receive, send)
 
 
@@ -564,6 +569,7 @@ class QueryResponse(BaseModel):
     content: str
     routing_mode: str
     evidence: list[EvidenceChunkResponse]
+    cited_chunk_ids: list[str] = Field(default_factory=list)
     reflection: ReflectionVerdictResponse
     hops: list[str]
 
@@ -815,11 +821,6 @@ def _chunks_to_evidence(result: RetrievalResult, citations: list[CitationSpan] |
     return evidence
 
 
-def _subgraph_to_hops(result: RetrievalResult) -> list[str]:
-    """Stable node keys for the retrieved subgraph — frontend highlights these."""
-    return list(result.subgraph_node_keys)
-
-
 def _node_to_response(node_id: str, attrs: dict) -> GraphNodeResponse:
     illustration = attrs.get("illustration")
     illustration_payload = (
@@ -862,14 +863,13 @@ def _edge_to_response(source: str, target: str, attrs: dict) -> GraphEdgeRespons
     )
 
 
-def _export_graph_response() -> GraphResponse:
-    """Build a GraphResponse from the loaded GraphBuilder — empty if not loaded."""
-    if not state.graph_loaded or state.graph_builder is None:
+def _export_graph_response(builder: GraphBuilder | None) -> GraphResponse:
+    if builder is None:
         return GraphResponse(nodes=[], edges=[])
 
     from backend.utils.associations import normalize_associations
 
-    graph = state.graph_builder.graph
+    graph = builder.graph
     normalize_associations(graph)
     nodes = [
         _node_to_response(n, a)
@@ -1164,6 +1164,13 @@ def _publish_storage(manager: RecoveryManager, files, commit, *, outcome: Public
     return value
 
 
+def _workspace_publisher(manager: RecoveryManager | None = None) -> WorkspacePublisher:
+    return WorkspacePublisher(
+        state, partial(_publish_storage, manager or _recovery_manager()),
+        bump_revision, _mark_storage_unavailable,
+    )
+
+
 def _parse_staged_file(staged: StagedFile, config: dict | None = None) -> list[Chunk]:
     """
     Parse without changing a committed source. Raw files are published only
@@ -1435,34 +1442,19 @@ def _publish_ingest(
         ingested_source_ids=sorted({chunk.source_id for chunk in all_chunks}),
         warnings=apply_result.warnings[:20],
     )
-    try:
-        job.progress_stage = "Publishing documents…"
-        _publish_storage(
-            _recovery_manager(),
-            files,
-            lambda transaction_id: state.store.replace_sources(
-                all_chunks, replaced_source_ids=replaced_sources, transaction_id=transaction_id
-            ),
-            outcome=job.publication,
-            expected_sql_bytes=2 * sum(len(chunk.model_dump_json().encode("utf-8")) for chunk in all_chunks),
-        )
-
-        state.vector_index = new_index
-        state.index_loaded = True
-        state.graph_builder = final_builder
-        state.graph_loaded = final_builder.node_count() > 0
-        if state.illustration_worker is not None:
-            state.illustration_worker.reset(final_builder, state.store)
-        bump_revision()
-        job.result = prepared_result
-        job.progress_stage = "Done"
-        job.status = "done"
-    except BaseException as exc:
-        failure = _publication_adoption_failure(job.publication, "Upload was saved")
-        if failure is not None and isinstance(exc, Exception):
-            raise failure from exc
-        raise
-
+    job.progress_stage = "Publishing documents…"
+    _workspace_publisher().publish(
+        files,
+        lambda transaction_id: state.store.replace_sources(
+            all_chunks, replaced_source_ids=replaced_sources, transaction_id=transaction_id
+        ),
+        graph=final_builder, index=new_index, index_loaded=True,
+        committed_message="Upload was saved", outcome=job.publication,
+        expected_sql_bytes=2 * sum(len(chunk.model_dump_json().encode("utf-8")) for chunk in all_chunks),
+    )
+    job.result = prepared_result
+    job.progress_stage = "Done"
+    job.status = "done"
 
 
 def _ingest_locked(job: _IngestJob, staged: list[StagedFile], epoch: int, job_dir: Path) -> None:
@@ -1483,11 +1475,6 @@ async def _run_ingest_job(
     try:
         async with _ingest_queue:
             await asyncio.to_thread(_ingest, job, staged, epoch, job_dir)
-        if job.status == "done" and state.illustration_worker is not None:
-            try:
-                await state.illustration_worker.scan_and_enqueue_pending()
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"Illustration enqueue after ingest failed: {exc}")
     except Exception as exc:  # noqa: BLE001
         from backend.llm import LLMError
         from backend.utils.processes import ProcessingLimitError
@@ -1633,7 +1620,11 @@ def workspace_status(request: Request) -> dict:
     ws = current_workspace.get()
     if hosted_mode():
         return {"loaded": ws is not None, "version": ws.version if ws else 0}
-    return {"loaded": state.store is not None, "version": current_revision()}
+    return run_locked(lambda: {
+        "loaded": state.store is not None,
+        "version": current_revision(),
+        "workspace_id": state.store.workspace_id() if state.store is not None else None,
+    })
 
 
 def _bundle_workspace():
@@ -1648,12 +1639,21 @@ def _bundle_workspace():
 @app.get("/api/workspace/export")
 @locked
 def workspace_export():
-    content = export_bundle(_bundle_workspace())
+    _require_available_storage()
+    workspace = _bundle_workspace()
+    content = export_bundle(workspace)
+    requested = _requested_local_workspace.get()
+    if requested is not None and workspace.store.workspace_id() is None:
+        workspace.store.claim_workspace(requested)
+        _require_available_storage()
     return StreamingResponse(io.BytesIO(content), media_type="application/zip", headers={"Content-Disposition": 'attachment; filename="knowledge-base.lumin"', "X-Workspace-Version": str(current_revision()), "Access-Control-Expose-Headers": "X-Workspace-Version"})
 
 
 @app.post("/api/workspace/import")
-async def workspace_import(request: Request, file: UploadFile | None = File(default=None), empty: bool = Form(default=False)):
+async def workspace_import(
+    request: Request, file: UploadFile | None = File(default=None), empty: bool = Form(default=False),
+    previous_workspace_id: str | None = Form(default=None), previous_version: int | None = Form(default=None),
+):
     if file is None and not empty:
         raise HTTPException(422, "Supply a .lumin bundle or empty=true.")
     content = b""
@@ -1685,6 +1685,15 @@ async def workspace_import(request: Request, file: UploadFile | None = File(defa
             except BaseException:
                 candidate.close()
                 raise
+        requested = request.headers.get("X-Workspace-Id")
+        identifier = workspace_id(requested) if requested is not None else None
+        owner = state.store.workspace_id() if state.store is not None else None
+        if identifier is not None and (
+            (owner is not None and owner != identifier and previous_version is None)
+            or (previous_version is not None and (previous_workspace_id != owner or previous_version != current_revision()))
+        ):
+            raise HTTPException(409, "The server workspace changed. Reopen its active knowledge base before switching.")
+
         # Prepare embeddings and graph in a temporary candidate, then publish
         # using the same crash-safe transaction mechanism as normal ingestion.
         candidate = Workspace("local", state.config, state.embedder, temp_parent=_workspace_dir("staging"))
@@ -1714,15 +1723,16 @@ async def workspace_import(request: Request, file: UploadFile | None = File(defa
                 files.extend([(candidate_path, _index_path()), (candidate_path.with_suffix(".json"), _index_path().with_suffix(".json"))])
             else:
                 files.extend([(None, _index_path()), (None, _index_path().with_suffix(".json"))])
-            _publish_storage(_recovery_manager(), files, lambda transaction_id: state.store.replace_sources(chunks, replaced_source_ids={c.source_id for c in state.store.get_all_chunks()}, transaction_id=transaction_id))
-            state.vector_index = candidate.vector_index
-            state.index_loaded = bool(chunks)
-            state.graph_builder = candidate.graph_builder.clone(_graph_path())
-            state.graph_loaded = bool(state.graph_builder.node_count())
-            if state.illustration_worker is not None:
-                state.illustration_worker.reset(state.graph_builder, state.store)
-            bump_epoch()
-            bump_revision()
+            replaced_sources = {chunk.source_id for chunk in state.store.get_all_chunks()}
+            _workspace_publisher().publish(
+                files,
+                lambda transaction_id: state.store.replace_sources(
+                    chunks, replaced_source_ids=replaced_sources, transaction_id=transaction_id, workspace_id=identifier
+                ),
+                graph=candidate.graph_builder.clone(_graph_path()),
+                index=candidate.vector_index, index_loaded=bool(chunks),
+                replaces_workspace=True, committed_message="Workspace was restored",
+            )
             return {"loaded": True, "version": current_revision()}
         finally:
             candidate.close()
@@ -1809,6 +1819,7 @@ def get_suggestions(n: int = 6) -> list[str]:
     """
     import random
 
+    _require_available_storage()
     if state.graph_builder is None:
         return []
 
@@ -1868,7 +1879,8 @@ def get_suggestions(n: int = 6) -> list[str]:
 @locked
 def get_graph() -> GraphResponse:
     """Return the concept knowledge graph for the frontend visualization."""
-    return _export_graph_response()
+    _require_available_storage()
+    return _export_graph_response(state.graph_builder if state.graph_loaded else None)
 
 
 @app.get("/api/source/{source_id}")
@@ -2061,20 +2073,13 @@ def _require_current_revision(revision: int) -> None:
 def _finish_query(request: QueryRequest, prepared: _PreparedQuery, gen: GenerationResult) -> QueryResponse:
     _require_current_revision(prepared.revision)
 
-    evidence = _chunks_to_evidence(prepared.retrieval_result, gen.citations)
-    hops = _subgraph_to_hops(prepared.retrieval_result)
-
-    # If the user explicitly forced a routing mode, echo it back so the frontend
-    # label always matches what was requested (even when the pipeline falls back
-    # to an empty result).
-    response_routing_mode = request.routing_mode or gen.routing_mode
-
     return QueryResponse(
         content=gen.answer,
-        routing_mode=response_routing_mode,
-        evidence=evidence,
+        routing_mode=request.routing_mode or gen.routing_mode,
+        evidence=_chunks_to_evidence(prepared.retrieval_result, gen.citations),
+        cited_chunk_ids=gen.evidence_chunk_ids,
         reflection=ReflectionVerdictResponse(**gen.reflection.model_dump()),
-        hops=hops,
+        hops=prepared.retrieval_result.subgraph_node_keys,
     )
 
 
@@ -2112,53 +2117,35 @@ def _clear_data_reserved() -> dict[str, Any]:
     for derived_dir in DERIVED_ASSET_DIRS:
         paths.update(path.resolve() for path in regular_files(_workspace_dir("processed") / derived_dir))
     before_count = state.store.count()
-    outcome = PublicationOutcome()
-    try:
-        deleted_chunks = _publish_storage(
-            manager,
-            [(None, path) for path in sorted(paths)],
-            lambda transaction_id: state.store.clear_all(transaction_id=transaction_id),
-            outcome=outcome,
-        )
-        if deleted_chunks is None:
-            deleted_chunks = before_count  # callback may raise after committing
+    previous_graph = state.graph_builder
 
-        # Only committed clears invalidate admitted jobs and the in-memory state.
-        bump_epoch()
-        bump_revision()
-        state.vector_index = VectorIndex(state.embedder)
-        state.index_loaded = False
+    def clear_runtime_state() -> None:
         from backend.retrieval.graph_retriever import clear_node_embeddings
-        if current_workspace.get() is not None and state.graph_builder is not None:
-            clear_node_embeddings(state.graph_builder.graph)
+        if current_workspace.get() is not None and previous_graph is not None:
+            clear_node_embeddings(previous_graph.graph)
         else:
             clear_node_embeddings()
-        state.graph_builder = GraphBuilder(graph_path)  # starts empty since file is gone
-        state.graph_loaded = False
-        if state.illustration_worker is not None:
-            state.illustration_worker.reset(state.graph_builder, state.store)
-        deleted_files = len(raw_files)
-        deleted_illustrations = len(illustration_files)
-
         with REGISTRY_LOCK:
             # Active jobs retain their admission slots until the worker observes
             # the changed epoch and exits; repeated clears cannot bypass the cap.
             prune_terminal_jobs(_jobs, max_completed=0)
         _issued_uploads.clear()
 
-        logger.info(
-            f"Data cleared: {deleted_chunks} chunks, {deleted_files} raw files, "
-            f"{deleted_illustrations} illustrations, index + graph reset."
-        )
-        return {
-            "deleted_chunks": deleted_chunks,
-            "deleted_raw_files": deleted_files,
-        }
-    except BaseException as exc:
-        failure = _publication_adoption_failure(outcome, "Data was cleared")
-        if failure is not None and isinstance(exc, Exception):
-            raise failure from exc
-        raise
+    deleted_chunks = _workspace_publisher(manager).publish(
+        [(None, path) for path in sorted(paths)],
+        lambda transaction_id: state.store.clear_all(transaction_id=transaction_id),
+        graph=GraphBuilder(graph_path, load_existing=False),
+        index=VectorIndex(state.embedder), index_loaded=False,
+        replaces_workspace=True, committed_message="Data was cleared",
+        finish_adoption=clear_runtime_state,
+    )
+    if deleted_chunks is None:
+        deleted_chunks = before_count  # callback may raise after committing
+    logger.info(
+        "Data cleared: %d chunks, %d raw files, %d illustrations, index + graph reset.",
+        deleted_chunks, len(raw_files), len(illustration_files),
+    )
+    return {"deleted_chunks": deleted_chunks, "deleted_raw_files": len(raw_files)}
 
 
 @app.delete("/api/data")
@@ -2359,29 +2346,8 @@ def _require_graph_builder() -> GraphBuilder:
     """Return the live GraphBuilder, initialising a fresh one if needed."""
     _require_available_storage()
     if state.graph_builder is None:
-        graph_path = Path(
-            state.config.get("graph_db", {}).get("path", "backend/data/processed/graph.json")
-        )
-        state.graph_builder = GraphBuilder(graph_path)
+        state.graph_builder = GraphBuilder(_graph_path())
     return state.graph_builder
-
-
-def _persist_graph(builder: GraphBuilder) -> None:
-    """Save graph to disk, re-export JSON, and re-warm the embedding cache."""
-    graph_path = Path(
-        state.config.get("graph_db", {}).get("path", "backend/data/processed/graph.json")
-    )
-    # Callers have already changed the in-memory graph. Invalidate detached
-    # answers even if persistence fails, since subsequent reads see that edit.
-    bump_revision()
-    builder.save()
-    export_graph(builder.graph, graph_path)
-    state.graph_loaded = True
-    if state.embedder:
-        try:
-            warm_graph_retriever(builder.graph, state.embedder)
-        except ModelResourcesBusy:
-            logger.info("Graph saved; embedding cache refresh deferred until the model is available")
 
 
 class GraphOpsRequest(BaseModel):
@@ -2435,17 +2401,13 @@ def graph_ops(request: GraphOpsRequest) -> dict:
             commit = lambda transaction_id: state.store.replace_sources(notes, replaced_source_ids=replaced, transaction_id=transaction_id)
         else:
             commit = lambda transaction_id: state.store.replace_sources([], transaction_id=transaction_id)
-        _publish_storage(_recovery_manager(), files, commit, outcome=outcome, expected_sql_bytes=2 * sum(len(chunk.model_dump_json().encode("utf-8")) for chunk in notes) if changed_notes else 0)
-        state.graph_builder = candidate.clone(_graph_path())
-        state.graph_loaded = bool(candidate.node_count())
-        state.vector_index = new_index
-        if changed_notes:
-            state.index_loaded = bool(chunks)
-        bump_revision()
-        # Lazy graph-owned embedding caches see changed signatures on next read.
-        # Position-only edits never need a model inference or cache warm-up.
-        inverse = list(reversed(inverses))
-        return {"version": current_revision(), "inverses": inverse, "inverse": inverse, "results": [{"inverse": item} for item in inverses], "graph": _export_graph_response().model_dump()}
+        graph_response = _export_graph_response(candidate).model_dump()
+        _workspace_publisher().publish(
+            files, commit, graph=candidate.clone(_graph_path()), index=new_index,
+            index_loaded=bool(chunks) if changed_notes else state.index_loaded,
+            committed_message="Graph changes were saved", outcome=outcome,
+            expected_sql_bytes=2 * sum(len(chunk.model_dump_json().encode("utf-8")) for chunk in notes) if changed_notes else 0,
+        )
     except UploadRejected as exc:
         raise HTTPException(exc.status, exc.detail) from exc
     except (ValueError, TypeError, KeyError) as exc:
@@ -2453,6 +2415,12 @@ def graph_ops(request: GraphOpsRequest) -> dict:
     finally:
         if outcome.status != "pending":
             remove_staging(directory, _workspace_dir("staging"))
+
+    inverse = list(reversed(inverses))
+    return {
+        "version": current_revision(), "inverses": inverse, "inverse": inverse,
+        "results": [{"inverse": item} for item in inverses], "graph": graph_response,
+    }
 
 
 @app.get("/api/graph/duplicates")
@@ -2532,15 +2500,7 @@ def get_graph_node_detail(node_id: str) -> GraphNodeDetailResponse:
 
     base = _node_to_response(node_id, builder.graph.nodes[node_id])
 
-    # Collect chunk_ids from the node's source_ids attribute.
-    chunk_ids: list[str] = []
-    seen: set[str] = set()
-    for cid in builder.graph.nodes[node_id].get("source_ids", []):
-        if cid not in seen:
-            seen.add(cid)
-            chunk_ids.append(cid)
-
-    return GraphNodeDetailResponse(**base.model_dump(), evidence=_chunk_ids_to_evidence(chunk_ids))
+    return GraphNodeDetailResponse(**base.model_dump(), evidence=_chunk_ids_to_evidence(base.source_ids))
 
 
 @app.delete("/api/graph/node/{node_id}")

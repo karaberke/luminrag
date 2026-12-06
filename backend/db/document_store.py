@@ -1,37 +1,13 @@
-"""
-Stage 1 - Multimodal Ingestion: document_store.py
-
-SQLite-backed persistent store for all Chunk objects produced by the
-ingestion pipeline. Downstream stages (graph construction, retrieval)
-use this store to trace graph nodes back to source text.
-
-Schema (single table `chunks`):
-    chunk_id  TEXT PRIMARY KEY
-    source_id TEXT
-    modality  TEXT
-    text      TEXT
-    metadata  TEXT   -- JSON-serialised Chunk.metadata dict
-
-Public API:
-    store = DocumentStore(db_path)
-    store.save_chunks(chunks)
-    store.replace_sources(chunks)   -> list[str] (old chunk ids of replaced sources)
-    store.get_chunk(chunk_id)
-    store.get_chunk_sources(chunk_ids) -> dict[str, str] (chunk id -> source id)
-    store.get_chunks_by_source(source_id)
-    store.get_first_chunk_by_source(source_id)
-    store.get_all_chunks()
-    store.delete_source(source_id)  -> int (rows deleted)
-    store.count()                   -> int
-"""
+"""SQLite storage for source chunks and publication recovery markers."""
 
 from __future__ import annotations
 
 import json
 import sqlite3
 import threading
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterable
 
 from backend.schemas import Chunk
 
@@ -54,6 +30,13 @@ _CREATE_TRANSACTIONS = """
 CREATE TABLE IF NOT EXISTS storage_transactions (
     transaction_id TEXT PRIMARY KEY,
     committed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+"""
+
+_CREATE_WORKSPACE = """
+CREATE TABLE IF NOT EXISTS local_workspace (
+    slot INTEGER PRIMARY KEY CHECK (slot = 1),
+    workspace_id TEXT NOT NULL
 );
 """
 
@@ -102,7 +85,7 @@ class DocumentStore:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL;")  # safe concurrent reads
         self._conn.execute("PRAGMA synchronous=FULL;")
-        self._conn.executescript(_CREATE_TABLE + _CREATE_INDEX + _CREATE_TRANSACTIONS)
+        self._conn.executescript(_CREATE_TABLE + _CREATE_INDEX + _CREATE_TRANSACTIONS + _CREATE_WORKSPACE)
         self._conn.commit()
 
     # ------------------------------------------------------------------
@@ -120,8 +103,22 @@ class DocumentStore:
             self._conn.executemany(_INSERT, rows)
             self._conn.commit()
 
+    @contextmanager
+    def _publication_transaction(self, transaction_id: str | None) -> Iterator[None]:
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE;")
+                yield
+                if transaction_id is not None:
+                    self._conn.execute("INSERT INTO storage_transactions (transaction_id) VALUES (?);", (transaction_id,))
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
+
     def replace_sources(
-        self, chunks: list[Chunk], *, replaced_source_ids: Iterable[str] = (), transaction_id: str | None = None
+        self, chunks: list[Chunk], *, replaced_source_ids: Iterable[str] = (), transaction_id: str | None = None,
+        workspace_id: str | None = None,
     ) -> list[str]:
         """
         Atomically replace every source present in *chunks*: all prior chunks
@@ -133,40 +130,35 @@ class DocumentStore:
         """
         source_ids = list(dict.fromkeys([*(c.source_id for c in chunks), *replaced_source_ids]))
         rows = [_chunk_to_row(chunk) for chunk in chunks]
-        with self._lock:
-            try:
-                self._conn.execute("BEGIN IMMEDIATE;")
-                old_ids: list[str] = []
-                for sid in source_ids:
-                    old_ids.extend(
-                        r[0]
-                        for r in self._conn.execute(
-                            "SELECT chunk_id FROM chunks WHERE source_id = ?;", (sid,)
-                        ).fetchall()
+        with self._publication_transaction(transaction_id):
+            old_ids: list[str] = []
+            for sid in source_ids:
+                old_ids.extend(
+                    row[0] for row in self._conn.execute(
+                        "SELECT chunk_id FROM chunks WHERE source_id = ?;", (sid,)
                     )
-                    self._conn.execute("DELETE FROM chunks WHERE source_id = ?;", (sid,))
-                self._conn.executemany(_INSERT, rows)
-                if transaction_id is not None:
-                    self._conn.execute("INSERT INTO storage_transactions (transaction_id) VALUES (?);", (transaction_id,))
-                self._conn.commit()
-            except BaseException:
-                self._conn.rollback()
-                raise
+                )
+                self._conn.execute("DELETE FROM chunks WHERE source_id = ?;", (sid,))
+            self._conn.executemany(_INSERT, rows)
+            if workspace_id is not None:
+                self._conn.execute("INSERT OR REPLACE INTO local_workspace VALUES (1, ?)", (workspace_id,))
         return old_ids
+
+    def workspace_id(self) -> str | None:
+        """Persistent owner of the self-hosted data, absent on legacy installations."""
+        with self._lock:
+            row = self._conn.execute("SELECT workspace_id FROM local_workspace WHERE slot = 1").fetchone()
+            return row[0] if row is not None else None
+
+    def claim_workspace(self, workspace_id: str) -> None:
+        """Bind a legacy store to the first browser that backs up its contents."""
+        with self._lock, self._conn:
+            self._conn.execute("INSERT OR IGNORE INTO local_workspace VALUES (1, ?)", (workspace_id,))
 
     def clear_all(self, *, transaction_id: str | None = None) -> int:
         """Delete every chunk in the store. Returns the number of rows deleted."""
-        with self._lock:
-            try:
-                self._conn.execute("BEGIN IMMEDIATE;")
-                cur = self._conn.execute("DELETE FROM chunks;")
-                if transaction_id is not None:
-                    self._conn.execute("INSERT INTO storage_transactions (transaction_id) VALUES (?);", (transaction_id,))
-                self._conn.commit()
-                return cur.rowcount
-            except BaseException:
-                self._conn.rollback()
-                raise
+        with self._publication_transaction(transaction_id):
+            return self._conn.execute("DELETE FROM chunks;").rowcount
 
     @property
     def path(self) -> Path:

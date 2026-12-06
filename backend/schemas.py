@@ -70,6 +70,13 @@ class ReflectionVerdict(BaseModel):
     verification_status: Literal["verified", "skipped", "unavailable"] = "verified"
 
 
+class ProposedQuote(BaseModel):
+    """A model-supplied quote awaiting a match against a visible passage."""
+
+    source_number: int = Field(ge=1, description="The passage number [N] used in answer.")
+    quote: str = Field(max_length=4000, description="Exact supporting sentence copied verbatim from that passage.")
+
+
 class CitationSpan(BaseModel):
     """Verified quote in one numbered passage; offsets address original chunk text."""
 

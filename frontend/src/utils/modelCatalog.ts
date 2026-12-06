@@ -37,6 +37,10 @@ export const MODEL_PRESETS: Record<LlmProvider, ModelOption[]> = {
   ollama: [option('llama3.2', 'Llama 3.2')],
 }
 
+function stringList(value: unknown): string[] | undefined {
+  return Array.isArray(value) ? value.filter((item) => typeof item === 'string') : undefined
+}
+
 let catalog: Promise<ModelOption[]> | undefined
 /** Share the public catalog across dialog openings; no provider key is sent. */
 export function openRouterModels(): Promise<ModelOption[]> {
@@ -52,12 +56,12 @@ export function openRouterModels(): Promise<ModelOption[]> {
       const models = new Map<string, ModelOption>()
       for (const row of rows.slice(0, 5000)) {
         if (!row || typeof row !== 'object' || typeof row.id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/.test(row.id) || row.id.endsWith(':batch')) continue
-        const inputs = Array.isArray(row.architecture?.input_modalities) ? row.architecture.input_modalities.filter((value: unknown) => typeof value === 'string') as string[] : undefined
-        const outputs = Array.isArray(row.architecture?.output_modalities) ? row.architecture.output_modalities.filter((value: unknown) => typeof value === 'string') as string[] : undefined
+        const inputs = stringList(row.architecture?.input_modalities)
+        const outputs = stringList(row.architecture?.output_modalities)
         if ((inputs && !inputs.includes('text')) || (outputs && (outputs.length !== 1 || outputs[0] !== 'text'))) continue
         models.set(row.id, { id: row.id, name: typeof row.name === 'string' ? row.name.slice(0, 200) : row.id,
           architecture: { input_modalities: inputs, output_modalities: outputs },
-          supported_parameters: Array.isArray(row.supported_parameters) ? row.supported_parameters.filter((value: unknown) => typeof value === 'string') : undefined })
+          supported_parameters: stringList(row.supported_parameters) })
       }
       if (!models.size) throw new Error('Empty model catalog')
       const preferred = MODEL_PRESETS.openrouter.map((model) => model.id)

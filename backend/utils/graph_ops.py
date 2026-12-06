@@ -47,13 +47,10 @@ def resolve_wikilinks(builder: GraphBuilder, key: str) -> None:
     remove_association_supports(graph, kind="wikilink", owner=key)
     if attrs.get("node_type") != "note":
         return
-    from backend.graph._llm import resolve_synonym
-    names = [data.get("name", "") for node, data in graph.nodes(data=True) if node != key]
     by_name = {data.get("name", "").strip().casefold(): node for node, data in graph.nodes(data=True) if node != key}
     for match in _WIKILINK.findall(attrs.get("body", "")):
         name = match.split("|", 1)[0].split("#", 1)[0].strip()
-        resolved = resolve_synonym(name, names, None, 0.9)
-        target = by_name.get((resolved or name).strip().casefold())
+        target = by_name.get(name.casefold())
         if target:
             builder.add_related_to(key, target, confidence=1.0, kind="wikilink", owner=key,
                                    source_chunk_ids=[note_chunk_id(key)])

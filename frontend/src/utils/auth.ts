@@ -1,4 +1,4 @@
-import { ApiError, apiFetch, apiJson, isAbortError, onAuthRequired, readErrorDetail } from './api'
+import { apiJson, apiRequest, isAbortError, onAuthRequired } from './api'
 
 export interface AuthStatus {
   authenticated: boolean
@@ -40,16 +40,14 @@ export function observeSessionStatus(
  * sent in the request body — never stored, logged, or put in a URL.
  */
 export async function createSession(token: string, signal?: AbortSignal): Promise<void> {
-  const res = await apiFetch('/api/auth/session', {
+  await apiRequest('/api/auth/session', {
     method: 'POST',
     json: { token },
     signal,
     skipAuthCheck: true,
   })
-  if (!res.ok) throw new ApiError(res.status, await readErrorDetail(res))
 }
 
 export async function endSession(): Promise<void> {
-  const res = await apiFetch('/api/auth/session', { method: 'DELETE', skipAuthCheck: true })
-  if (!res.ok) throw new ApiError(res.status, await readErrorDetail(res))
+  await apiRequest('/api/auth/session', { method: 'DELETE', skipAuthCheck: true })
 }

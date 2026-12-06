@@ -170,13 +170,10 @@ def synthesize_contents(
     if not chunk.text.strip():
         return []
 
-    def _esc(s: str) -> str:
-        return s.replace("{", "{{").replace("}", "}}")
-
     prompt = _PROMPT.format(
-        topics=_esc(", ".join(topic_names) if topic_names else "(none)"),
-        subtopics=_esc(", ".join(subtopic_names) if subtopic_names else "(none)"),
-        text=_esc(chunk.text[:_MAX_TEXT_CHARS]),
+        topics=", ".join(topic_names) if topic_names else "(none)",
+        subtopics=", ".join(subtopic_names) if subtopic_names else "(none)",
+        text=chunk.text[:_MAX_TEXT_CHARS],
         max_per_chunk=max_per_chunk,
     )
     raw = safe_call_json(prompt, cfg, max_tokens=cfg.get("max_tokens", 2000), response_model=_ContentItems)

@@ -12,19 +12,14 @@ Public API:
 from __future__ import annotations
 
 import logging
-import re
 
 from pydantic import BaseModel, Field
 
 from backend.llm import structured
-from backend.schemas import CitationSpan, GenerationResult, ReflectionVerdict, RetrievalResult
+from backend.schemas import ProposedQuote as _AnswerCitation
+from backend.schemas import GenerationResult, ReflectionVerdict, RetrievalResult
 from backend.self_rag.self_rag_reflector import reflect_answer
-from backend.utils.context import (
-    context_chunks as _context_chunks,
-    format_context as _format_chunks,
-    generation_context_chars,
-)
-from backend.utils.text import find_quote_span
+from backend.utils.context import generation_context_chars, prepare_context
 from backend.generation.prompts import (
     DENSE_RAG_PROMPT,
     GRAPH_RAG_PROMPT,
@@ -36,11 +31,6 @@ from backend.generation.prompts import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-class _AnswerCitation(BaseModel):
-    source_number: int = Field(ge=1, description="The passage number [N] used in answer.")
-    quote: str = Field(max_length=4000, description="Exact supporting sentence copied verbatim from that passage.")
 
 
 class _AnswerOutput(BaseModel):
@@ -133,53 +123,6 @@ def _call_llm(prompt: str, system: str, cfg: dict) -> _AnswerOutput:
 
 
 # ---------------------------------------------------------------------------
-# Citation extraction
-# ---------------------------------------------------------------------------
-
-_CITATION_RE = re.compile(r"\[(\d+)\]")
-
-
-def _extract_cited_chunk_ids(answer: str, result: RetrievalResult) -> list[str]:
-    """
-    Parse [N] citations from the answer text and map back to chunk ids.
-    Returns an empty list if the result has no chunks or no citations found.
-    """
-    cited_ids: list[str] = []
-    seen: set[str] = set()
-
-    for match in _CITATION_RE.finditer(answer):
-        n = int(match.group(1))
-        idx = n - 1  # citations are 1-based
-        if 0 <= idx < len(result.chunks):
-            chunk_id = result.chunks[idx].id
-            if chunk_id not in seen:
-                seen.add(chunk_id)
-                cited_ids.append(chunk_id)
-
-    return cited_ids
-
-
-def _validate_citations(output: _AnswerOutput, result: RetrievalResult) -> list[CitationSpan]:
-    cited = set(_extract_cited_chunk_ids(output.answer, result))
-    validated: list[CitationSpan] = []
-    seen: set[str] = set()
-    for citation in output.citations:
-        if citation.source_number > len(result.chunks):
-            continue
-        chunk = result.chunks[citation.source_number - 1]
-        if chunk.id not in cited or chunk.id in seen:
-            continue
-        span = find_quote_span(chunk.text, citation.quote)
-        if span is None:
-            continue
-        start, end = span
-        validated.append(CitationSpan(chunk_id=chunk.id, source_number=citation.source_number,
-                                      quote=chunk.text[start:end], quote_start=start, quote_end=end))
-        seen.add(chunk.id)
-    return validated
-
-
-# ---------------------------------------------------------------------------
 # Prompt builder
 # ---------------------------------------------------------------------------
 
@@ -187,6 +130,7 @@ def _build_prompt(
     question: str,
     result: RetrievalResult,
     max_chars: int,
+    context: str,
 ) -> str:
     """Select and fill the appropriate prompt template."""
     mode = result.routing_mode
@@ -194,25 +138,14 @@ def _build_prompt(
     if mode == "none":
         return NO_RETRIEVAL_PROMPT.format(question=question)
 
-    context = _format_chunks(result, max_chars, question=question)
-
-    if mode == "graph":
-        relationships = _format_relationships(result, max_chars)
-        return GRAPH_RAG_PROMPT.format(
+    if mode in {"graph", "hybrid"}:
+        template = GRAPH_RAG_PROMPT if mode == "graph" else HYBRID_RAG_PROMPT
+        return template.format(
             question=question,
             context=context,
-            relationships=relationships,
+            relationships=_format_relationships(result, max_chars),
         )
 
-    if mode == "hybrid":
-        relationships = _format_relationships(result, max_chars)
-        return HYBRID_RAG_PROMPT.format(
-            question=question,
-            context=context,
-            relationships=relationships,
-        )
-
-    # dense
     return DENSE_RAG_PROMPT.format(question=question, context=context)
 
 
@@ -231,8 +164,8 @@ def generate(
     Steps:
       1. Build a prompt (dense / graph / no-retrieval) from the retrieval result.
       2. Call the configured LLM.
-      3. Run reflect_answer (Self-RAG post-generation gate).
-      4. Extract [N] citations from the answer text.
+      3. Resolve citations and supporting quotes against the numbered passages.
+      4. Run reflect_answer (Self-RAG post-generation gate).
       5. Return GenerationResult.
 
     Args:
@@ -246,11 +179,8 @@ def generate(
     cfg = {"max_tokens": DEFAULT_GENERATION_MAX_TOKENS, **config.get("generator", {})}
     max_chars = generation_context_chars(question, config)
 
-    visible_result = retrieval_result.model_copy(update={
-        "chunks": (_context_chunks(retrieval_result, max_chars, question=question)
-                   if retrieval_result.routing_mode != "none" else []),
-    })
-    if retrieval_result.routing_mode != "none" and not any(chunk.text.strip() for chunk in visible_result.chunks):
+    context = prepare_context(retrieval_result, max_chars, question=question)
+    if context.requires_sources and not any(chunk.text.strip() for chunk in context.chunks):
         # Retrieval and its source filters must not silently become a general-
         # knowledge answer. With no usable evidence, neither generation nor
         # answer reflection can supply grounded facts, so spend no provider call.
@@ -264,8 +194,9 @@ def generate(
             ),
             evidence_chunk_ids=[], citations=[],
         )
-    prompt = _build_prompt(question, retrieval_result, max_chars)
-    citations: list[CitationSpan] = []
+    prompt = _build_prompt(question, retrieval_result, max_chars, context.text)
+    cited_ids: list[str] = []
+    citations = []
 
     system = SYSTEM_PROMPT + "\n\n" + _CITATION_INSTRUCTIONS
     if config.get("query_mode") == "fast":
@@ -275,7 +206,8 @@ def generate(
     try:
         output = _call_llm(prompt, system, cfg)
         answer = output.answer
-        citations = _validate_citations(output, visible_result)
+        cited_ids = context.cited_chunk_ids(answer)
+        citations = context.verified_quotes(output.citations, cited_ids)
     except Exception as exc:
         failed = True
         logger.error(f"LLM generation failed: {exc}")
@@ -294,27 +226,25 @@ def generate(
                                        is_supported=False, is_useful=False, reasoning="Fast mode: answer verification was not run.",
                                        verification_status="skipped")
     else:
-        # Reflection formats the same question with generation_context_chars,
-        # so it sees exactly the numbered passages shown to generation.
-        reflection = reflect_answer(question, retrieval_result, answer, config)
-        if (retrieval_result.routing_mode != "none" and reflection.verification_status == "verified"
+        reflection = reflect_answer(question, context, answer, config)
+        if (context.requires_sources and reflection.verification_status == "verified"
                 and not reflection.is_supported):
             # A failed source check must not leave the known unsupported claim
             # as the answer. Keep the retrieved passages available to inspect.
             answer = UNSUPPORTED_ANSWER
+            cited_ids = []
             citations = []
-    evidence_chunk_ids = _extract_cited_chunk_ids(answer, visible_result)
 
     logger.debug(
         f"Generated answer ({len(answer)} chars) — "
         f"supported={reflection.is_supported} useful={reflection.is_useful} "
-        f"citations={len(evidence_chunk_ids)}"
+        f"citations={len(cited_ids)}"
     )
 
     return GenerationResult(
         answer=answer,
         routing_mode=retrieval_result.routing_mode,
         reflection=reflection,
-        evidence_chunk_ids=evidence_chunk_ids,
+        evidence_chunk_ids=cited_ids,
         citations=citations,
     )

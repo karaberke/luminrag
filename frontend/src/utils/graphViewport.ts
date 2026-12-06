@@ -2,7 +2,7 @@ import type Sigma from 'sigma'
 import type { Dimensions } from 'sigma/types'
 
 /** Freeze a fresh extent only on topology/layout changes or the explicit Fit action. */
-export function fitGraphBounds(renderer: Sigma, { animate = true, preserveScale = false }: { animate?: boolean; preserveScale?: boolean } = {}): boolean {
+export function fitGraphBounds(renderer: Sigma, { animate = !globalThis.window?.matchMedia?.('(prefers-reduced-motion: reduce)').matches, preserveScale = false }: { animate?: boolean; preserveScale?: boolean } = {}): boolean {
   const container = renderer.getContainer()
   // Sigma substitutes a 1x1 stage for hidden containers. Never freeze a fitted
   // extent against that fallback: wait until the panel has real dimensions.

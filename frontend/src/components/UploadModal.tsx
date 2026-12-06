@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import Modal from './Modal'
 import { useTheme } from '../theme'
 import { ApiError, apiJson, errorMessage, isAbortError } from '../utils/api'
 import { activeWorkspaceId, bindOriginalsToJob, discardStagedOriginals, stageOriginals, withOriginalsLock } from '../storage/db'
@@ -34,7 +35,6 @@ function describeUploadError(e: unknown): string {
   }
 }
 
-/** Multipart POST straight to the backend (default). */
 async function ingestDirect(entries: FileEntry[], signal: AbortSignal, workspaceId: string): Promise<string> {
   const form = new FormData()
   for (const { file } of entries) form.append('files', file, file.name)
@@ -57,9 +57,9 @@ export default function UploadModal({ onClose, onJobStarted }: UploadModalProps)
   const isDark = theme === 'dark'
 
   const busy = stage === 'uploading' || stage === 'starting'
-  const cancellable = stage === 'uploading'
   useEffect(() => {
     const controller = new AbortController()
+    lifetimeRef.current = controller
     apiJson<{ features?: { accepted_extensions?: string[]; max_file_bytes?: number } }>('/api/health', { signal: controller.signal }).then((health) => {
       if (health.features?.accepted_extensions?.length) setAccepted(health.features.accepted_extensions.join(','))
       if (health.features?.max_file_bytes) setMaxBytes(health.features.max_file_bytes)
@@ -67,14 +67,6 @@ export default function UploadModal({ onClose, onJobStarted }: UploadModalProps)
     return () => controller.abort()
   }, [])
 
-  // Abort any in-flight upload when the modal unmounts
-  useEffect(() => {
-    const controller = new AbortController()
-    lifetimeRef.current = controller
-    return () => controller.abort()
-  }, [])
-
-  // Auto-close shortly after the job has been handed off
   useEffect(() => {
     if (stage !== 'done') return
     const t = setTimeout(onClose, 1500)
@@ -105,27 +97,31 @@ export default function UploadModal({ onClose, onJobStarted }: UploadModalProps)
     if (!entries.length || busy) return
     const controller = new AbortController()
     uploadAbortRef.current = controller
-    lifetimeRef.current?.signal.addEventListener('abort', () => controller.abort(), { once: true })
-    // Snapshot so ordering/flags can't change mid-upload (controls are disabled too)
-    const snapshot = entries.map((e) => ({ ...e, slides: e.slides && isPdf(e.file) }))
+    const lifetime = lifetimeRef.current?.signal
+    const abort = () => controller.abort()
+    lifetime?.addEventListener('abort', abort)
     setError(null)
     let stagedOriginals: string | null = null
 
     try {
       const workspaceId = activeWorkspaceId()
-      const unsupported = snapshot.find(({ file }) => !accepted.split(',').some((extension) => file.name.toLowerCase().endsWith(extension)))
+      const extensions = accepted.split(',')
+      const unsupported = entries.find(({ file }) => !extensions.some((extension) => file.name.toLowerCase().endsWith(extension)))
       if (unsupported) throw new Error(`Unsupported file: ${unsupported.file.name}`)
-      if (snapshot.some(({ file }) => file.size > maxBytes)) throw new Error(`Files must be no larger than ${Math.round(maxBytes / 1024 / 1024)} MB.`)
+      if (entries.some(({ file }) => file.size > maxBytes)) throw new Error(`Files must be no larger than ${Math.round(maxBytes / 1024 / 1024)} MB.`)
       setStage('uploading')
       await withOriginalsLock(workspaceId, async () => {
         if (controller.signal.aborted) return
-        stagedOriginals = await stageOriginals(snapshot.map(({ file }) => file), workspaceId)
-        if (controller.signal.aborted) { await discardStagedOriginals(stagedOriginals); stagedOriginals = null; return }
+        stagedOriginals = await stageOriginals(entries.map(({ file }) => file), workspaceId)
+        if (controller.signal.aborted) {
+          await discardStagedOriginals(stagedOriginals)
+          stagedOriginals = null
+          return
+        }
         setStage('starting')
-        const jobId = await ingestDirect(snapshot, controller.signal, workspaceId)
+        const jobId = await ingestDirect(entries, controller.signal, workspaceId)
         await bindOriginalsToJob(stagedOriginals, jobId)
         stagedOriginals = null
-        // Hand off to App immediately — App owns all polling from here.
         onJobStarted(jobId, workspaceId)
         setStage('done')
       }, true)
@@ -135,13 +131,14 @@ export default function UploadModal({ onClose, onJobStarted }: UploadModalProps)
       setError(describeUploadError(e))
       setStage('error')
     } finally {
+      lifetime?.removeEventListener('abort', abort)
       if (uploadAbortRef.current === controller) uploadAbortRef.current = null
     }
   }
 
   const handleCancel = () => {
-    if (busy) {
-      if (!cancellable) return
+    if (stage === 'starting') return
+    if (stage === 'uploading') {
       uploadAbortRef.current?.abort()
       setStage('idle')
       setError(null)
@@ -151,36 +148,22 @@ export default function UploadModal({ onClose, onJobStarted }: UploadModalProps)
   }
 
   const handleClose = () => {
-    if (busy && !cancellable) return
+    if (stage === 'starting') return
     uploadAbortRef.current?.abort()
     onClose()
   }
 
-  const stageLabel = (): string => {
-    switch (stage) {
-      case 'uploading': return `Uploading ${entries.length} file${entries.length !== 1 ? 's' : ''}…`
-      case 'starting':   return 'Starting ingestion…'
-      default:           return 'Upload & Ingest'
-    }
-  }
-
   return (
-    <div className={`fixed inset-0 z-50 flex items-center justify-center backdrop-blur-sm ${
-      isDark ? 'bg-black/60' : 'bg-black/30'
-    }`}>
-      <div className={`lumin-modal-card border rounded-2xl shadow-2xl w-full max-w-lg mx-4 overflow-hidden ${
-        isDark ? 'bg-slate-900 border-slate-700' : 'bg-white border-slate-200'
-      }`}>
-        {/* Header */}
+    <Modal labelledBy="upload-title" onClose={handleClose} className="upload-dialog">
         <div className={`flex items-center justify-between px-5 py-4 border-b ${
           isDark ? 'border-slate-800' : 'border-slate-100'
         }`}>
-          <h2 className={`text-sm font-semibold ${isDark ? 'text-white' : 'text-slate-900'}`}>
-            Upload Course Content
+          <h2 id="upload-title" className={`text-sm font-semibold ${isDark ? 'text-white' : 'text-slate-900'}`}>
+            Add materials
           </h2>
           <button
             onClick={handleClose}
-            disabled={busy && !cancellable}
+            disabled={stage === 'starting'}
             className={`transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${isDark ? 'text-slate-500 hover:text-slate-300' : 'text-slate-400 hover:text-slate-600'}`}
             aria-label="Close"
           >
@@ -190,7 +173,6 @@ export default function UploadModal({ onClose, onJobStarted }: UploadModalProps)
           </button>
         </div>
 
-        {/* Body */}
         <div className="px-5 py-4 space-y-4">
           {stage === 'done' ? (
             <div className={`flex items-center gap-2 ${isDark ? 'text-green-400' : 'text-green-600'}`}>
@@ -202,19 +184,7 @@ export default function UploadModal({ onClose, onJobStarted }: UploadModalProps)
             </div>
           ) : (
             <>
-              {/* Drop zone */}
               <div
-                aria-disabled={busy}
-                className={`lumin-dropzone border-2 border-dashed rounded-xl p-6 text-center transition-colors ${
-                  busy
-                    ? `opacity-50 cursor-not-allowed ${isDark ? 'border-slate-700' : 'border-slate-300'}`
-                    : dragging
-                      ? 'cursor-pointer border-indigo-500 bg-indigo-500/5'
-                      : isDark
-                        ? 'cursor-pointer border-slate-700 hover:border-indigo-600'
-                        : 'cursor-pointer border-slate-300 hover:border-indigo-400 hover:bg-indigo-50/50'
-                }`}
-                onClick={() => { if (!busy) inputRef.current?.click() }}
                 onDragOver={(e) => { e.preventDefault(); if (!busy) setDragging(true) }}
                 onDragLeave={() => setDragging(false)}
                 onDrop={(e) => { e.preventDefault(); setDragging(false); addFiles(e.dataTransfer.files) }}
@@ -228,19 +198,34 @@ export default function UploadModal({ onClose, onJobStarted }: UploadModalProps)
                   disabled={busy}
                   onChange={(e) => { addFiles(e.target.files); e.target.value = '' }}
                 />
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5"
-                  className={`w-8 h-8 mx-auto mb-2 ${isDark ? 'text-slate-600' : 'text-slate-400'}`}>
-                  <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4M17 8l-5-5-5 5M12 3v12" strokeLinecap="round" strokeLinejoin="round" />
-                </svg>
-                <p className={`text-sm font-medium mb-1 ${isDark ? 'text-slate-300' : 'text-slate-700'}`}>
-                  Drop files here or click to browse
-                </p>
-                <p className={`text-xs ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
-                  {accepted.replace(/\./g, '').split(',').join(' · ').toUpperCase()} · {Math.round(maxBytes / 1024 / 1024)} MB per file
-                </p>
+                <button
+                  type="button"
+                  aria-label="Choose files"
+                  disabled={busy}
+                  onClick={() => inputRef.current?.click()}
+                  className={`lumin-dropzone block w-full border-2 border-dashed rounded-xl p-6 text-center transition-colors ${
+                    busy
+                      ? `opacity-50 cursor-not-allowed ${isDark ? 'border-slate-700' : 'border-slate-300'}`
+                      : dragging
+                        ? 'cursor-pointer border-indigo-500 bg-indigo-500/5'
+                        : isDark
+                          ? 'cursor-pointer border-slate-700 hover:border-indigo-600'
+                          : 'cursor-pointer border-slate-300 hover:border-indigo-400 hover:bg-indigo-50/50'
+                  }`}
+                >
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5"
+                    className={`w-8 h-8 mx-auto mb-2 ${isDark ? 'text-slate-600' : 'text-slate-400'}`}>
+                    <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4M17 8l-5-5-5 5M12 3v12" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
+                  <span className={`block text-sm font-medium mb-1 ${isDark ? 'text-slate-300' : 'text-slate-700'}`}>
+                    Drop files here or click to browse
+                  </span>
+                  <span className={`block text-xs ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
+                    {accepted.replace(/\./g, '').split(',').join(' · ').toUpperCase()} · {Math.round(maxBytes / 1024 / 1024)} MB per file
+                  </span>
+                </button>
               </div>
 
-              {/* File list */}
               {entries.length > 0 && (
                 <ul className="space-y-1.5 max-h-52 overflow-y-auto">
                   {entries.map(({ id, file, slides }) => (
@@ -294,7 +279,6 @@ export default function UploadModal({ onClose, onJobStarted }: UploadModalProps)
           )}
         </div>
 
-        {/* Footer */}
         <div className={`flex items-center justify-end gap-2 px-5 py-3 border-t ${
           isDark ? 'border-slate-800 bg-slate-950/40' : 'border-slate-100 bg-slate-50/60'
         }`}>
@@ -309,7 +293,7 @@ export default function UploadModal({ onClose, onJobStarted }: UploadModalProps)
             <>
               <button
                 onClick={handleCancel}
-                disabled={busy && !cancellable}
+                disabled={stage === 'starting'}
                 className={`text-xs px-3 py-1.5 rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                   isDark ? 'text-slate-500 hover:text-slate-300' : 'text-slate-500 hover:text-slate-700'
                 }`}
@@ -321,19 +305,13 @@ export default function UploadModal({ onClose, onJobStarted }: UploadModalProps)
                 disabled={!entries.length || busy}
                 className="text-sm bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 disabled:cursor-not-allowed text-white px-4 py-1.5 rounded-lg transition-colors flex items-center gap-2"
               >
-                {busy ? (
-                  <>
-                    <div className="w-3.5 h-3.5 border border-white/30 border-t-white rounded-full animate-spin" />
-                    {stageLabel()}
-                  </>
-                ) : (
-                  'Upload & Ingest'
-                )}
+                {busy && <div className="w-3.5 h-3.5 border border-white/30 border-t-white rounded-full animate-spin" />}
+                {stage === 'uploading' ? `Uploading ${entries.length} file${entries.length !== 1 ? 's' : ''}…`
+                  : stage === 'starting' ? 'Starting ingestion…' : 'Upload & Ingest'}
               </button>
             </>
           )}
         </div>
-      </div>
-    </div>
+    </Modal>
   )
 }
