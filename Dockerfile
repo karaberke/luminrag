@@ -1,3 +1,9 @@
+FROM rust:1.91.1-slim-bookworm@sha256:8514999d4786ef12efe89239e86b3d0a021b94b9d35108c8efe6c79ca7dc1a65 AS native
+WORKDIR /build
+COPY native/Cargo.toml native/Cargo.lock ./
+COPY native/src/ src/
+RUN cargo build --release --locked --offline
+
 FROM python:3.11-slim@sha256:ae952e0a57138a4317b9b61caaa19a8217c2f356803f8d7e63aad08769950937
 
 WORKDIR /app
@@ -30,6 +36,7 @@ COPY scripts/cache_models.py scripts/cache_models.py
 RUN python scripts/cache_models.py
 
 COPY . .
+COPY --from=native /build/target/release/liblumin_native.so backend/
 
 RUN useradd --create-home --uid 1000 lumin \
     && mkdir -p backend/data/processed backend/data/raw backend/data/staging /var/cache/luminrag \

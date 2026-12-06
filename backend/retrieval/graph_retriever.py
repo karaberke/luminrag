@@ -407,6 +407,8 @@ def retrieve_graph(
     store: DocumentStore,
     embedder: Embedder,
     config: dict,
+    *,
+    query_vector: np.ndarray | None = None,
 ) -> RetrievalResult:
     cfg = config.get("graph_retriever", {})
     max_hops = int(cfg.get("max_hops", 3))
@@ -422,7 +424,7 @@ def retrieve_graph(
         logger.warning("Graph is empty — returning empty RetrievalResult.")
         return RetrievalResult(chunks=[], subgraph=[], routing_mode="graph")
 
-    q_emb = getattr(embedder, "embed_query", embedder.embed_one)(query)
+    q_emb = query_vector if query_vector is not None else getattr(embedder, "embed_query", embedder.embed_one)(query)
     source_limit = multi_document_source_limit(query)
     chunk_sources: dict[str, str] = {}
     node_ids: dict[str, list[str]] = {}

@@ -149,8 +149,12 @@ def _retrieve_hybrid(
     config: dict,
 ) -> RetrievalResult:
     """Merge dense and graph evidence in retrieval order."""
-    dense_result = retrieve_dense(sub_q, vector_index, store, config)
-    graph_result = retrieve_graph(sub_q, graph_builder, store, embedder, config)
+    # Reuse only within this retrieval and only across the same model instance.
+    vector = None
+    if embedder is not None and getattr(vector_index, "embedder", None) is embedder and graph_builder.graph:
+        vector = getattr(embedder, "embed_query", embedder.embed_one)(sub_q)
+    dense_result = retrieve_dense(sub_q, vector_index, store, config, query_vector=vector)
+    graph_result = retrieve_graph(sub_q, graph_builder, store, embedder, config, query_vector=vector)
     return _merge_results([dense_result, graph_result])
 
 

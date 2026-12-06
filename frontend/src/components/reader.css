@@ -3,7 +3,7 @@
   margin: 0;
   max-width: 42ch;
   color: var(--ink);
-  font-size: clamp(1.35rem, 2.8vw, 1.85rem);
+  font-size: calc(clamp(1.35rem, 2.8vw, 1.85rem) * var(--reading-scale, 1));
   font-weight: 600;
   line-height: 1.25;
   letter-spacing: -.035em;
@@ -13,7 +13,7 @@
 .reader-answer {
   min-width: 0;
   max-width: 68ch;
-  font-size: 1.045rem;
+  font-size: calc(1.045rem * var(--reading-scale, 1));
   line-height: 1.65;
   overflow-wrap: anywhere;
 }
@@ -175,6 +175,7 @@
 }
 
 .reader-source-quote blockquote {
+  font-size: calc(1rem * var(--reading-scale, 1));
   margin: 0;
   padding: 0.5rem 0.75rem;
   border-left: 3px solid var(--moss);
@@ -209,7 +210,7 @@
 
 .reader-source-text {
   margin-top: 0.75rem;
-  font-size: 0.875rem;
+  font-size: calc(.875rem * var(--reading-scale, 1));
   line-height: 1.65;
   white-space: pre-wrap;
 }
@@ -239,7 +240,7 @@
 .evidence-index, .evidence-cited { color: var(--moss); font-size: .76rem; font-weight: 600; }
 .evidence-cited { margin-inline-start: auto; }
 .evidence-meta { color: var(--muted-ink); font-size: .76rem; overflow-wrap: anywhere; }
-.evidence-text { margin-top: .5rem; color: var(--ink); font-size: .89rem; line-height: 1.6; overflow-wrap: anywhere; }
+.evidence-text { margin-top: .5rem; color: var(--ink); font-size: calc(.89rem * var(--reading-scale, 1)); line-height: 1.6; overflow-wrap: anywhere; }
 .evidence-row-actions :is(a,button), .reader-link, .answer-evidence-toggle, :is(.answer-verification,.reader-retrieval) summary {
   min-height: 32px; font-size: .8rem; color: var(--moss); cursor: pointer;
 }

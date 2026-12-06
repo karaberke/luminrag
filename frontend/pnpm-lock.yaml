@@ -7,16 +7,21 @@ settings:
 overrides:
   katex: 0.18.2
 
+patchedDependencies:
+  sigma@4.0.3:
+    hash: 6c719f86ab649a28fdf7ab22db9d983667e56e006954bd8cec7bd888a907dbf0
+    path: patches/sigma@4.0.3.patch
+
 importers:
 
   .:
     dependencies:
       '@react-sigma/core':
         specifier: ^6.0.0
-        version: 6.0.0(graphology@0.26.0(graphology-types@0.24.8))(react@19.3.1)(sigma@4.0.3(graphology-types@0.24.8))
+        version: 6.0.0(graphology@0.26.0(graphology-types@0.24.8))(react@19.3.1)(sigma@4.0.3(patch_hash=6c719f86ab649a28fdf7ab22db9d983667e56e006954bd8cec7bd888a907dbf0)(graphology-types@0.24.8))
       '@react-sigma/layout-forceatlas2':
         specifier: ^6.0.0
-        version: 6.0.0(graphology-layout-forceatlas2@0.10.1(graphology-types@0.24.8))(graphology@0.26.0(graphology-types@0.24.8))(react@19.3.1)(sigma@4.0.3(graphology-types@0.24.8))
+        version: 6.0.0(graphology-layout-forceatlas2@0.10.1(graphology-types@0.24.8))(graphology@0.26.0(graphology-types@0.24.8))(react@19.3.1)(sigma@4.0.3(patch_hash=6c719f86ab649a28fdf7ab22db9d983667e56e006954bd8cec7bd888a907dbf0)(graphology-types@0.24.8))
       dexie:
         specifier: ^4.4.7
         version: 4.4.7
@@ -60,8 +65,8 @@ importers:
         specifier: ^6.0.0
         version: 6.0.0
       sigma:
-        specifier: ^4.0.3
-        version: 4.0.3(graphology-types@0.24.8)
+        specifier: 4.0.3
+        version: 4.0.3(patch_hash=6c719f86ab649a28fdf7ab22db9d983667e56e006954bd8cec7bd888a907dbf0)(graphology-types@0.24.8)
       zod:
         specifier: ^4.6.7
         version: 4.6.7
@@ -2054,23 +2059,23 @@ snapshots:
 
   '@oxc-project/types@0.155.0': {}
 
-  '@react-sigma/core@6.0.0(graphology@0.26.0(graphology-types@0.24.8))(react@19.3.1)(sigma@4.0.3(graphology-types@0.24.8))':
+  '@react-sigma/core@6.0.0(graphology@0.26.0(graphology-types@0.24.8))(react@19.3.1)(sigma@4.0.3(patch_hash=6c719f86ab649a28fdf7ab22db9d983667e56e006954bd8cec7bd888a907dbf0)(graphology-types@0.24.8))':
     dependencies:
       graphology: 0.26.0(graphology-types@0.24.8)
       react: 19.3.1
-      sigma: 4.0.3(graphology-types@0.24.8)
+      sigma: 4.0.3(patch_hash=6c719f86ab649a28fdf7ab22db9d983667e56e006954bd8cec7bd888a907dbf0)(graphology-types@0.24.8)
 
-  '@react-sigma/layout-core@6.0.0(graphology@0.26.0(graphology-types@0.24.8))(react@19.3.1)(sigma@4.0.3(graphology-types@0.24.8))':
+  '@react-sigma/layout-core@6.0.0(graphology@0.26.0(graphology-types@0.24.8))(react@19.3.1)(sigma@4.0.3(patch_hash=6c719f86ab649a28fdf7ab22db9d983667e56e006954bd8cec7bd888a907dbf0)(graphology-types@0.24.8))':
     dependencies:
-      '@react-sigma/core': 6.0.0(graphology@0.26.0(graphology-types@0.24.8))(react@19.3.1)(sigma@4.0.3(graphology-types@0.24.8))
+      '@react-sigma/core': 6.0.0(graphology@0.26.0(graphology-types@0.24.8))(react@19.3.1)(sigma@4.0.3(patch_hash=6c719f86ab649a28fdf7ab22db9d983667e56e006954bd8cec7bd888a907dbf0)(graphology-types@0.24.8))
     transitivePeerDependencies:
       - graphology
       - react
       - sigma
 
-  '@react-sigma/layout-forceatlas2@6.0.0(graphology-layout-forceatlas2@0.10.1(graphology-types@0.24.8))(graphology@0.26.0(graphology-types@0.24.8))(react@19.3.1)(sigma@4.0.3(graphology-types@0.24.8))':
+  '@react-sigma/layout-forceatlas2@6.0.0(graphology-layout-forceatlas2@0.10.1(graphology-types@0.24.8))(graphology@0.26.0(graphology-types@0.24.8))(react@19.3.1)(sigma@4.0.3(patch_hash=6c719f86ab649a28fdf7ab22db9d983667e56e006954bd8cec7bd888a907dbf0)(graphology-types@0.24.8))':
     dependencies:
-      '@react-sigma/layout-core': 6.0.0(graphology@0.26.0(graphology-types@0.24.8))(react@19.3.1)(sigma@4.0.3(graphology-types@0.24.8))
+      '@react-sigma/layout-core': 6.0.0(graphology@0.26.0(graphology-types@0.24.8))(react@19.3.1)(sigma@4.0.3(patch_hash=6c719f86ab649a28fdf7ab22db9d983667e56e006954bd8cec7bd888a907dbf0)(graphology-types@0.24.8))
       graphology-layout-forceatlas2: 0.10.1(graphology-types@0.24.8)
     transitivePeerDependencies:
       - graphology
@@ -3395,7 +3400,7 @@ snapshots:
 
   shebang-regex@3.0.0: {}
 
-  sigma@4.0.3(graphology-types@0.24.8):
+  sigma@4.0.3(patch_hash=6c719f86ab649a28fdf7ab22db9d983667e56e006954bd8cec7bd888a907dbf0)(graphology-types@0.24.8):
     dependencies:
       events: 3.3.0
       graphology-utils: 2.5.2(graphology-types@0.24.8)

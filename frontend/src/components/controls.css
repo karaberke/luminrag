@@ -209,3 +209,6 @@
   .reader-segment-btn { min-height: 38px; }
   .reader-chip { min-height: 32px; }
 }
+
+.reader-type-size { display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
+.reader-type-size select { color: var(--ink); background: var(--paper); }

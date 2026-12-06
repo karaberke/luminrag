@@ -49,7 +49,8 @@ def prepare_space(root: Path, output: Path) -> Path:
                     if not source.is_file():
                         raise ValueError("Deployment source is not a regular file.")
                     sources.append((source, relative))
-    for name in ("frontend/src/utils/modelDefaults.json", "scripts/cache_models.py", "requirements-hosted.txt", "requirements-hosted.lock",
+    for name in ("native/Cargo.toml", "native/Cargo.lock", "native/src/lib.rs", "native/src/topic_edges.rs",
+                 "frontend/src/utils/modelDefaults.json", "scripts/cache_models.py", "requirements-hosted.txt", "requirements-hosted.lock",
                  "requirements-bootstrap.txt", "requirements-bootstrap.lock", "LICENSE", "README.md"):
         source = _checked_source(root, root / name)
         if not source.is_file():

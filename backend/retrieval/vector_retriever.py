@@ -27,6 +27,7 @@ import numpy as np
 
 from backend.db.document_store import DocumentStore
 from backend.credentials import is_hosted
+from backend.native import top_k_rows
 from backend.retrieval.embedder import Embedder
 from backend.schemas import Chunk, RetrievalResult
 
@@ -57,6 +58,10 @@ class VectorIndex:
         return list(self._chunk_ids)
 
     @property
+    def embedder(self) -> Embedder:
+        return self._embedder
+
+    @property
     def model_name(self) -> str | None:
         return self._model_name or getattr(self._embedder, "model_name", None)
 
@@ -69,25 +74,36 @@ class VectorIndex:
             raise ValueError("Chunk IDs must be unique within an index.")
         dim = self._embedder.dimension
         model_name = getattr(self._embedder, "model_name", None)
-        previous_positions: dict[str, int] = {}
-        previous_texts: dict[str, str] = {}
+        previous_rows: dict[str, tuple[str, int]] = {}
+        row_by_text: dict[str, int] = {}
         if (reuse_from is not None and reuse_from._embedder is self._embedder
                 and reuse_from._index is not None and reuse_from._index.shape[1] == dim
                 and reuse_from._model_name == model_name and previous_chunks is not None):
-            previous_positions = {cid: i for i, cid in enumerate(reuse_from._chunk_ids)}
-            previous_texts = {chunk.id: chunk.text for chunk in previous_chunks}
+            positions = {cid: i for i, cid in enumerate(reuse_from._chunk_ids)}
+            for old_chunk in previous_chunks:
+                position = positions.get(old_chunk.id)
+                if position is not None:
+                    previous_rows[old_chunk.id] = (old_chunk.text, position)
+                    row_by_text.setdefault(old_chunk.text, position)
+
         embeddings = np.empty((len(chunks), dim), dtype=np.float32)
-        changed = []
+        pending: dict[str, list[int]] = {}
         for i, chunk in enumerate(chunks):
-            if chunk.id in previous_positions and previous_texts.get(chunk.id) == chunk.text:
-                embeddings[i] = reuse_from._index[previous_positions[chunk.id]]
+            previous = previous_rows.get(chunk.id)
+            # Keep each unchanged row exactly. Moving a passage or sharing its
+            # text with another source also permits reuse within this index.
+            row = previous[1] if previous and previous[0] == chunk.text else row_by_text.get(chunk.text)
+            if row is None:
+                pending.setdefault(chunk.text, []).append(i)
             else:
-                changed.append(i)
-        if changed:
-            vectors = self._embedder.embed([chunks[i].text for i in changed])
-            if vectors.shape != (len(changed), dim) or not np.isfinite(vectors).all():
+                embeddings[i] = reuse_from._index[row]
+        if pending:
+            vectors = self._embedder.embed(list(pending))
+            if vectors.shape != (len(pending), dim) or not np.isfinite(vectors).all():
                 raise ValueError("Embedding dimensions do not match the configured model.")
-            embeddings[changed] = vectors
+            for vector, destination_rows in zip(vectors, pending.values()):
+                for row in destination_rows:
+                    embeddings[row] = vector
         self._index = np.ascontiguousarray(embeddings, dtype=np.float32)
         self._chunk_ids = chunk_ids
         self._model_name = model_name
@@ -161,20 +177,19 @@ class VectorIndex:
         self._chunk_ids = chunk_ids
         self._model_name = model_name
 
-    def search(self, query: str, top_k: int = 5) -> list[tuple[str, float]]:
+    def search(self, query: str, top_k: int = 5, *, query_vector: np.ndarray | None = None) -> list[tuple[str, float]]:
         if self._index is None:
             raise RuntimeError("Index has not been built or loaded.")
         k = min(top_k, len(self._chunk_ids))
         if k <= 0:
             return []
-        query_embed = getattr(self._embedder, "embed_query", self._embedder.embed_one)
-        query_vector = np.asarray(query_embed(query), dtype=np.float32).reshape(-1)
+        if query_vector is None:
+            query_vector = getattr(self._embedder, "embed_query", self._embedder.embed_one)(query)
+        query_vector = np.asarray(query_vector, dtype=np.float32).reshape(-1)
         if query_vector.shape != (self._index.shape[1],) or not np.isfinite(query_vector).all():
             raise ValueError("Invalid query embedding.")
         scores = self._index @ query_vector
-        positions = np.argpartition(-scores, k - 1)[:k]
-        # Stable tie ordering by original position makes bundle round trips exact.
-        positions = positions[np.lexsort((positions, -scores[positions]))]
+        positions = top_k_rows(scores, k)
         return [(self._chunk_ids[i], float(scores[i])) for i in positions]
 
     def __len__(self) -> int:
@@ -190,6 +205,8 @@ def retrieve_dense(
     index: VectorIndex,
     store: DocumentStore,
     config: dict,
+    *,
+    query_vector: np.ndarray | None = None,
 ) -> RetrievalResult:
     """
     Run a dense vector search and return a RetrievalResult.
@@ -204,7 +221,7 @@ def retrieve_dense(
         RetrievalResult with routing_mode="dense" and empty subgraph.
     """
     top_k = config.get("vector_retriever", {}).get("top_k", 5)
-    hits = index.search(query, top_k)
+    hits = index.search(query, top_k) if query_vector is None else index.search(query, top_k, query_vector=query_vector)
 
     chunks = store.get_chunks_by_ids(chunk_id for chunk_id, _score in hits)
     if len(chunks) != len(hits):

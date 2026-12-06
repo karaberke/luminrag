@@ -1,0 +1,105 @@
+diff --git a/dist/sigma.cjs.dev.js b/dist/sigma.cjs.dev.js
+index d1d451e..0f81946 100644
+--- a/dist/sigma.cjs.dev.js
++++ b/dist/sigma.cjs.dev.js
+@@ -715,14 +715,9 @@ var MouseCaptor = /*#__PURE__*/function (_Captor) {
+         var shouldRefresh = _this3.draggedEvents > 0;
+         _this3.draggedEvents = 0;
+ 
+-        // NOTE: this refresh is here to make sure `hideEdgesOnMove` and `hideLabelsOnMove` can work
+-        // when someone releases camera pan drag after having stopped moving.
+-        // See commit: https://github.com/jacomyal/sigma.js/commit/cfd9197f70319109db6b675dd7c82be493ca95a2
+-        // See also issue: https://github.com/jacomyal/sigma.js/issues/1290
+-        // It could be possible to render instead of scheduling a refresh but for
+-        // now it seems good enough.
++        // The graph data is unchanged. Draw edges and labels again after the drag.
+         var shouldRestoreDeferredRendering = _this3.renderer.getSetting("hideEdgesOnMove") || _this3.renderer.getSetting("hideLabelsOnMove");
+-        if (shouldRefresh && shouldRestoreDeferredRendering) _this3.renderer.refresh();
++        if (shouldRefresh && shouldRestoreDeferredRendering) _this3.renderer.scheduleRender();
+       }, 0);
+       this.emit("mouseup", getMouseCoords(e, this.container));
+ 
+@@ -5158,9 +5153,11 @@ var Sigma$1 = /*#__PURE__*/function (_TypedEventEmitter) {
+       if (!this.internals.graph.order) return exitRender();
+ 
+       // TODO: improve this heuristic or move to the captor itself?
+-      // TODO: deal with the touch captor here as well
+       var mouseCaptor = this.mouseCaptor;
+-      var moving = this.camera.isAnimating() || mouseCaptor.isMoving || mouseCaptor.draggedEvents || mouseCaptor.currentWheelDirection;
++      var touchCaptor = this.touchCaptor;
++      // A pinch can end one finger at a time. Only defer a frame while the captor still tracks the gesture.
++      var touchGesture = touchCaptor.startTouchesPositions.length > 0 && (touchCaptor.isPanningStage || touchCaptor.isZoomingStage);
++      var moving = this.camera.isAnimating() || mouseCaptor.isMoving || mouseCaptor.draggedEvents || mouseCaptor.currentWheelDirection || touchGesture;
+ 
+       // The camera-driven update happens via the "updated" listener, but processNodes and resize may have changed
+       // graph/viewport dimensions, so we refresh here too.
+diff --git a/dist/sigma.cjs.prod.js b/dist/sigma.cjs.prod.js
+index 33c1432..1562193 100644
+--- a/dist/sigma.cjs.prod.js
++++ b/dist/sigma.cjs.prod.js
+@@ -715,14 +715,9 @@ var MouseCaptor = /*#__PURE__*/function (_Captor) {
+         var shouldRefresh = _this3.draggedEvents > 0;
+         _this3.draggedEvents = 0;
+ 
+-        // NOTE: this refresh is here to make sure `hideEdgesOnMove` and `hideLabelsOnMove` can work
+-        // when someone releases camera pan drag after having stopped moving.
+-        // See commit: https://github.com/jacomyal/sigma.js/commit/cfd9197f70319109db6b675dd7c82be493ca95a2
+-        // See also issue: https://github.com/jacomyal/sigma.js/issues/1290
+-        // It could be possible to render instead of scheduling a refresh but for
+-        // now it seems good enough.
++        // The graph data is unchanged. Draw edges and labels again after the drag.
+         var shouldRestoreDeferredRendering = _this3.renderer.getSetting("hideEdgesOnMove") || _this3.renderer.getSetting("hideLabelsOnMove");
+-        if (shouldRefresh && shouldRestoreDeferredRendering) _this3.renderer.refresh();
++        if (shouldRefresh && shouldRestoreDeferredRendering) _this3.renderer.scheduleRender();
+       }, 0);
+       this.emit("mouseup", getMouseCoords(e, this.container));
+ 
+@@ -5158,9 +5153,11 @@ var Sigma$1 = /*#__PURE__*/function (_TypedEventEmitter) {
+       if (!this.internals.graph.order) return exitRender();
+ 
+       // TODO: improve this heuristic or move to the captor itself?
+-      // TODO: deal with the touch captor here as well
+       var mouseCaptor = this.mouseCaptor;
+-      var moving = this.camera.isAnimating() || mouseCaptor.isMoving || mouseCaptor.draggedEvents || mouseCaptor.currentWheelDirection;
++      var touchCaptor = this.touchCaptor;
++      // A pinch can end one finger at a time. Only defer a frame while the captor still tracks the gesture.
++      var touchGesture = touchCaptor.startTouchesPositions.length > 0 && (touchCaptor.isPanningStage || touchCaptor.isZoomingStage);
++      var moving = this.camera.isAnimating() || mouseCaptor.isMoving || mouseCaptor.draggedEvents || mouseCaptor.currentWheelDirection || touchGesture;
+ 
+       // The camera-driven update happens via the "updated" listener, but processNodes and resize may have changed
+       // graph/viewport dimensions, so we refresh here too.
+diff --git a/dist/sigma.esm.js b/dist/sigma.esm.js
+index 1e4070d..af77f1d 100644
+--- a/dist/sigma.esm.js
++++ b/dist/sigma.esm.js
+@@ -713,14 +713,9 @@ var MouseCaptor = /*#__PURE__*/function (_Captor) {
+         var shouldRefresh = _this3.draggedEvents > 0;
+         _this3.draggedEvents = 0;
+ 
+-        // NOTE: this refresh is here to make sure `hideEdgesOnMove` and `hideLabelsOnMove` can work
+-        // when someone releases camera pan drag after having stopped moving.
+-        // See commit: https://github.com/jacomyal/sigma.js/commit/cfd9197f70319109db6b675dd7c82be493ca95a2
+-        // See also issue: https://github.com/jacomyal/sigma.js/issues/1290
+-        // It could be possible to render instead of scheduling a refresh but for
+-        // now it seems good enough.
++        // The graph data is unchanged. Draw edges and labels again after the drag.
+         var shouldRestoreDeferredRendering = _this3.renderer.getSetting("hideEdgesOnMove") || _this3.renderer.getSetting("hideLabelsOnMove");
+-        if (shouldRefresh && shouldRestoreDeferredRendering) _this3.renderer.refresh();
++        if (shouldRefresh && shouldRestoreDeferredRendering) _this3.renderer.scheduleRender();
+       }, 0);
+       this.emit("mouseup", getMouseCoords(e, this.container));
+ 
+@@ -5156,9 +5151,11 @@ var Sigma$1 = /*#__PURE__*/function (_TypedEventEmitter) {
+       if (!this.internals.graph.order) return exitRender();
+ 
+       // TODO: improve this heuristic or move to the captor itself?
+-      // TODO: deal with the touch captor here as well
+       var mouseCaptor = this.mouseCaptor;
+-      var moving = this.camera.isAnimating() || mouseCaptor.isMoving || mouseCaptor.draggedEvents || mouseCaptor.currentWheelDirection;
++      var touchCaptor = this.touchCaptor;
++      // A pinch can end one finger at a time. Only defer a frame while the captor still tracks the gesture.
++      var touchGesture = touchCaptor.startTouchesPositions.length > 0 && (touchCaptor.isPanningStage || touchCaptor.isZoomingStage);
++      var moving = this.camera.isAnimating() || mouseCaptor.isMoving || mouseCaptor.draggedEvents || mouseCaptor.currentWheelDirection || touchGesture;
+ 
+       // The camera-driven update happens via the "updated" listener, but processNodes and resize may have changed
+       // graph/viewport dimensions, so we refresh here too.

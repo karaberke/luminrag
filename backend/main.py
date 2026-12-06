@@ -29,7 +29,7 @@ if not hosted_mode() and os.getenv("LUMINRAG_SKIP_DOTENV") != "1" and _env_file.
             os.environ.setdefault(_k.strip(), _v.strip())
 
 import yaml
-from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -39,7 +39,6 @@ from backend.db.document_store import DocumentStore
 from backend.llm import configured_model, ollama_base_url
 from backend.model_catalog import MODEL_CATALOG_PATH, list_models
 from backend.publication import RevisionUnavailable, WorkspacePublisher
-from backend.utils.associations import AssociationSupport
 from backend.utils.auth import (
     SESSION_COOKIE,
     SESSION_TTL_SECONDS,
@@ -104,9 +103,17 @@ from backend.retrieval.vector_retriever import VectorIndex
 from backend.retrieval.graph_retriever import reserve_node_embeddings, warm_up as warm_graph_retriever
 from backend.graph.graph_builder import GraphBuilder
 from backend.graph.graph_export import export_graph
+from backend.graph.exploration import (
+    MAX_PAGE_SIZE, ExplorePage, ExploreRequest, MissingGraphNode, TopicMap, explore, has_visible_nodes, topic_map,
+)
+from backend.graph.responses import (
+    GraphEdgeResponse, GraphNodeResponse, GraphResponse,
+    edge_response as _edge_to_response, node_response as _node_to_response,
+)
 from backend.graph.illustration_worker import IllustrationScheduler, illustrations_dir
 from backend.graph.schema import (
     STRUCTURAL_RELATIONS,
+    Illustration as IllustrationPayload,
     ProposalBundle,
     make_key,
     normalise_relation_label,
@@ -559,59 +566,6 @@ class QueryResponse(BaseModel):
     hops: list[str]
 
 
-class IllustrationPayload(BaseModel):
-    kind: Literal["diagram", "equation", "code", "image"]
-    hint: str = Field(max_length=10_000)
-
-
-class GraphNodeResponse(BaseModel):
-    """
-    Rich node payload for the frontend. Different fields are populated
-    depending on node_type — the frontend reads the ones it needs.
-    """
-
-    id: str
-    name: str
-    node_type: Literal["topic", "subtopic", "content", "note"]
-    source_ids: list[str] = Field(default_factory=list)
-    title: str | None = None
-    body: str | None = None
-    x: float | None = None
-    y: float | None = None
-    # Topic / Subtopic
-    summary: str | None = None
-    scope: Literal["broad", "narrow"] | None = None
-    illustration: IllustrationPayload | None = None
-    parent_topic_keys: list[str] = Field(default_factory=list)
-    # Content
-    content_type: str | None = None
-    parent_subtopic_keys: list[str] = Field(default_factory=list)
-    raw_excerpt: str | None = None
-    key_terms: list[str] = Field(default_factory=list)
-    illustration_path: str | None = None
-    # Frontend selection state — returned as `false` from the API; the
-    # frontend mutates client-side.
-    highlighted: bool = False
-
-
-class GraphEdgeResponse(BaseModel):
-    id: str
-    source: str
-    target: str
-    relation: str
-    label: str | None = None
-    confidence: float | None = None
-    source_chunk_ids: list[str] = Field(default_factory=list)
-    supports: list[AssociationSupport] = Field(default_factory=list)
-    highlighted: bool = False
-
-
-class GraphResponse(BaseModel):
-    nodes: list[GraphNodeResponse]
-    edges: list[GraphEdgeResponse]
-    association_version: Literal[1] = 1
-
-
 class GraphNodeDetailResponse(GraphNodeResponse):
     """
     Extended node payload served by GET /api/graph/node/{key} with the
@@ -619,6 +573,7 @@ class GraphNodeDetailResponse(GraphNodeResponse):
     """
 
     evidence: list[EvidenceChunkResponse] = Field(default_factory=list)
+    evidence_total: int = Field(description="Distinct stored source references, including missing legacy passages.")
 
 
 class IngestResponse(BaseModel):
@@ -804,48 +759,6 @@ def _chunks_to_evidence(result: RetrievalResult, citations: list[CitationSpan] |
             )
         )
     return evidence
-
-
-def _node_to_response(node_id: str, attrs: dict) -> GraphNodeResponse:
-    illustration = attrs.get("illustration")
-    illustration_payload = (
-        IllustrationPayload(**illustration)
-        if isinstance(illustration, dict)
-        else None
-    )
-    return GraphNodeResponse(
-        id=node_id,
-        name=attrs.get("name", node_id),
-        node_type=attrs.get("node_type", "content"),
-        source_ids=list(attrs.get("source_ids", [])),
-        title=attrs.get("title"), body=attrs.get("body"), x=attrs.get("x"), y=attrs.get("y"),
-        summary=attrs.get("summary"),
-        scope=attrs.get("scope"),
-        illustration=illustration_payload,
-        parent_topic_keys=list(attrs.get("parent_topic_keys", [])),
-        content_type=attrs.get("content_type"),
-        parent_subtopic_keys=list(attrs.get("parent_subtopic_keys", [])),
-        raw_excerpt=attrs.get("raw_excerpt") or None,
-        key_terms=list(attrs.get("key_terms", [])),
-        illustration_path=attrs.get("illustration_path"),
-    )
-
-
-def _edge_to_response(source: str, target: str, attrs: dict) -> GraphEdgeResponse:
-    from backend.utils.associations import association_id
-
-    relation = attrs.get("relation", "")
-    confidence = attrs.get("confidence") if relation == "RELATED_TO" else None
-    return GraphEdgeResponse(
-        id=association_id(source, target) if relation == "RELATED_TO" else f"{source}__{relation}__{target}",
-        source=source,
-        target=target,
-        relation=relation,
-        label=None,
-        confidence=confidence,
-        source_chunk_ids=list(attrs.get("source_chunk_ids", [])),
-        supports=list(attrs.get("supports", [])) if relation == "RELATED_TO" else [],
-    )
 
 
 def _export_graph_response(builder: GraphBuilder | None) -> GraphResponse:
@@ -1874,6 +1787,31 @@ def get_graph() -> GraphResponse:
     return _export_graph_response(state.graph_builder if state.graph_loaded else None)
 
 
+@app.get("/api/graph/summary")
+@locked
+def graph_summary() -> dict[str, bool]:
+    _require_available_storage()
+    return {"has_nodes": state.graph_loaded and has_visible_nodes(state.graph_builder.graph)}
+
+
+@app.get("/api/graph/topics/map")
+@locked
+def get_topic_map() -> TopicMap:
+    _require_available_storage()
+    return topic_map(state.graph_builder.graph if state.graph_loaded else None)
+
+
+@app.post("/api/graph/explore", response_model=ExplorePage, response_model_exclude_unset=True)
+@locked
+def explore_graph(request: ExploreRequest) -> ExplorePage:
+    _require_available_storage()
+    graph = state.graph_builder.graph if state.graph_loaded else None
+    try:
+        return explore(graph, request)
+    except MissingGraphNode as exc:
+        raise HTTPException(404, "Graph node not found.") from exc
+
+
 @app.get("/api/source/{source_id}")
 @locked
 def get_source_file(source_id: str):
@@ -2478,20 +2416,26 @@ def add_graph_node(request: AddNodeRequest) -> GraphNodeResponse:
     return _node_to_response(key, _require_graph_builder().graph.nodes[key])
 
 
-@app.get("/api/graph/node/{node_id}", response_model=GraphNodeDetailResponse)
+@app.get("/api/graph/node/{node_id:path}", response_model=GraphNodeDetailResponse)
 @locked
-def get_graph_node_detail(node_id: str) -> GraphNodeDetailResponse:
-    """
-    Return the rich node payload plus the resolved evidence trail from
-    the node's source_ids (joined with chunk text from SQLite).
-    """
-    builder = _require_graph_builder()
-    if node_id not in builder.graph:
-        raise HTTPException(status_code=404, detail=f"Node '{node_id}' not found.")
+def get_graph_node_detail(
+    node_id: str,
+    evidence_offset: Annotated[int, Query(ge=0)] = 0,
+    evidence_limit: Annotated[int | None, Query(ge=1, le=MAX_PAGE_SIZE)] = None,
+) -> GraphNodeDetailResponse:
+    """Return node metadata and resolve the requested page of source references."""
+    graph = _require_graph_builder().graph
+    if node_id not in graph or graph.nodes[node_id].get("node_type") == "chunk_ref":
+        raise HTTPException(404, "Graph node not found.")
 
-    base = _node_to_response(node_id, builder.graph.nodes[node_id])
-
-    return GraphNodeDetailResponse(**base.model_dump(), evidence=_chunk_ids_to_evidence(base.source_ids))
+    attrs = graph.nodes[node_id]
+    references = list(dict.fromkeys(attrs.get("source_ids", [])))
+    if evidence_limit is not None or evidence_offset:
+        end = evidence_offset + evidence_limit if evidence_limit is not None else None
+        attrs = {**attrs, "source_ids": references[evidence_offset:end]}
+    base = _node_to_response(node_id, attrs)
+    return GraphNodeDetailResponse(**base.model_dump(), evidence=_chunk_ids_to_evidence(base.source_ids),
+                                   evidence_total=len(references))
 
 
 @app.delete("/api/graph/node/{node_id}")

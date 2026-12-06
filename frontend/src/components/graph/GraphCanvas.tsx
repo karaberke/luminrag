@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, Component, type ReactNode, type RefObject } from 'react'
+import { useEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { SigmaContainer, useSigma, useRegisterEvents } from '@react-sigma/core'
 import type Sigma from 'sigma'
 import { DEFAULT_SETTINGS } from 'sigma/settings'
@@ -8,6 +8,7 @@ import type { GraphData, GraphNode } from '../../types'
 import { graphTopologyKey, selectedNeighborhood } from '../../utils/graph'
 import { resizeGraphViewport } from '../../utils/graphViewport'
 import { graphOptions } from './graphStyles'
+import GraphBoundary from './GraphBoundary'
 import { syncGraphology, toGraphology } from './toGraphology'
 import { useLayout } from './useLayout'
 import { useConnectGesture } from './useConnectGesture'
@@ -17,17 +18,11 @@ import '@react-sigma/core/lib/style.css'
 
 export interface CanvasMenu { node?: string; left: number; top: number; x: number; y: number }
 interface Props {
-  data: GraphData; dark: boolean; editMode: boolean; selectedNodeId: string | null; hiddenIds: Set<string>
+  data: GraphData; dark: boolean; labelScale?: number; editMode: boolean; selectedNodeId: string | null; hiddenIds: Set<string>
   selectedIds: string[]; onLassoChange: (ids: string[]) => void
   neighborMode: boolean; spacing: number; layoutRevision: number; active: boolean
   onNodeClick: (node: GraphNode) => void; onContext: (menu: CanvasMenu) => void
   onConnect: (source: string, target: string) => void; rendererRef: RefObject<Sigma | null>
-}
-
-class GraphBoundary extends Component<{ children: ReactNode; onRetry: () => void }, { error: string | null }> {
-  state = { error: null as string | null }
-  static getDerivedStateFromError(error: unknown) { return { error: error instanceof Error ? error.message : 'Graph display failed' } }
-  render() { return this.state.error ? <div role="alert" className="p-6 text-sm text-slate-500"><p>{/WebGL|rendering context/i.test(this.state.error) ? 'The canvas needs WebGL 2. Choose Browse nodes to explore this graph as a list.' : 'The graph could not be displayed. Try loading it again.'}</p><button className="mt-3 text-indigo-400" onClick={() => { this.props.onRetry(); this.setState({ error: null }) }}>Retry graph</button></div> : this.props.children }
 }
 
 function GraphController({ data, editMode, selectedNodeId, selectedIds, onLassoChange, hiddenIds, neighborMode, spacing, layoutRevision, active, onNodeClick, onContext, onConnect, line, lasso }: Omit<Props, 'dark' | 'rendererRef'> & { line: RefObject<SVGPathElement | null>; lasso: RefObject<SVGPathElement | null> }) {
@@ -94,10 +89,10 @@ function GraphController({ data, editMode, selectedNodeId, selectedIds, onLassoC
 
 export default function GraphCanvas({ rendererRef, ...props }: Props) {
   const [renderGraph, setRenderGraph] = useState(() => toGraphology(props.data))
-  const options = useMemo(() => graphOptions(props.dark), [props.dark])
+  const options = useMemo(() => graphOptions(props.dark, props.labelScale), [props.dark, props.labelScale])
   const line = useRef<SVGPathElement>(null)
   const lasso = useRef<SVGPathElement>(null)
-  return <GraphBoundary onRetry={() => setRenderGraph(toGraphology(props.data))}><div className="relative h-full w-full" onContextMenu={(event) => event.preventDefault()}>
+  return <GraphBoundary fallback="Choose Browse nodes to explore the graph as a list." onRetry={() => setRenderGraph(toGraphology(props.data))}><div className="relative h-full w-full" onContextMenu={(event) => event.preventDefault()}>
     <SigmaContainer graph={renderGraph} options={options} ref={rendererRef} style={{ height: '100%', width: '100%' }}>
       <GraphController {...props} line={line} lasso={lasso} />
     </SigmaContainer>

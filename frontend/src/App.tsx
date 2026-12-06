@@ -1,10 +1,9 @@
 import BrandMark from './components/BrandMark'
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from 'react'
 import { liveQuery } from 'dexie'
-import type { EvidenceChunk, GraphChangedDetail, GraphData, GraphNode, Message, NodeType } from './types'
+import type { EvidenceChunk, GraphChangedDetail, Message } from './types'
 import MessageBubble from './components/MessageBubble'
 import QueryInput from './components/QueryInput'
-import NodeDetailPanel from './components/NodeDetailPanel'
 import UploadModal from './components/UploadModal'
 import Modal from './components/Modal'
 import AccessGate from './components/AccessGate'
@@ -21,16 +20,18 @@ import {
   isAuthError,
 } from './utils/api'
 import { endSession, fetchAuthStatus, observeSessionStatus } from './utils/auth'
-import { evidenceForNode, type GraphTab, type NodeEvidenceState } from './utils/graph'
-import { emptyAnswerGraph, reduceAnswerGraph, visibleAnswerGraph } from './utils/answerGraph'
+import type { GraphTab } from './utils/graph'
+import { emptyAnswerGraph, reduceAnswerGraph } from './utils/answerGraph'
 import { activeWorkspaceId, clearWorkspaceData, db, hasCachedMaterials, invalidateWorkspaceCache, pendingIngestJobs, preloadSources, settleIngestOriginals, withOriginalsLock, workspaceGeneration } from './storage/db'
 import { scheduleWorkspaceSave } from './utils/workspaces'
 import { finishOpenRouterConnection, getLlmSettings, loadLlmSettings } from './utils/settings'
-import { applyGraphOps, resetGraphHistory } from './components/graph/useGraphStore'
+import { resetGraphHistory } from './components/graph/useGraphStore'
 import { DEFAULT_QUERY_SETTINGS, queryWorkspace, type QuerySettings } from './utils/query'
-import { ASSOCIATION_VERSION, normalizeGraphConnections } from './utils/connections'
+import { useReadingSize } from './hooks/useReadingSize'
+import type { CSSProperties } from 'react'
 
-const GraphPanel = lazy(() => import('./components/GraphPanel'))
+const WorkspaceGraph = lazy(() => import('./components/WorkspaceGraph'))
+const noHops: readonly string[] = []
 const SourceViewer = lazy(() => import('./components/source/SourceViewer'))
 
 /** connecting: waking server / checking status · locked: access key needed · error: status check failed */
@@ -40,22 +41,6 @@ interface IngestJobState {
   id: string
   stage: string
   failed?: boolean
-}
-
-interface AddNodePayload {
-  name: string
-  node_type: NodeType
-  body?: string
-  x?: number
-  y?: number
-  summary?: string
-  scope?: 'broad' | 'narrow'
-  content_type?: string
-  summary_beginner?: string
-  summary_intermediate?: string
-  summary_expert?: string
-  parent_topic_keys?: string[]
-  parent_subtopic_keys?: string[]
 }
 
 const ingestJobKey = (workspaceId = activeWorkspaceId()) => `lumin-ingest-job:${workspaceId}`
@@ -85,10 +70,10 @@ export default function App() {
   const [providerReady, setProviderReady] = useState(false)
   const [storageError, setStorageError] = useState<string | null>(null)
   const [answerGraph, dispatchGraph] = useReducer(reduceAnswerGraph, activeWorkspaceId(), emptyAnswerGraph)
-  const graph = useMemo(() => visibleAnswerGraph(answerGraph), [answerGraph])
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null)
-  const [evidenceVersion, setEvidenceVersion] = useState(0)
-  const [evidenceState, setEvidenceState] = useState<NodeEvidenceState | null>(null)
+  const [graphRevision, setGraphRevision] = useState(0)
+  const [graphVisit, setGraphVisit] = useState(0)
+  const [hasGraphNodes, setHasGraphNodes] = useState(false)
+  const [readingSize, setReadingSize] = useReadingSize()
   const [loading, setLoading] = useState(false)
   const [querySettings, setQuerySettings] = useState<QuerySettings>({ ...DEFAULT_QUERY_SETTINGS })
   const [graphOpen, setGraphOpen] = useState(false)
@@ -107,7 +92,6 @@ export default function App() {
   const [tokenRequired, setTokenRequired] = useState(false)
   const [connectAttempt, setConnectAttempt] = useState(0)
   const [wakingUp, setWakingUp] = useState(false)
-  const [editMode, setEditMode] = useState(false)
   const [suggestions, setSuggestions] = useState<string[]>([])
   const [ingestJob, setIngestJob] = useState<IngestJobState | null>(() => {
     const id = localStorage.getItem(ingestJobKey())
@@ -117,8 +101,6 @@ export default function App() {
   const sourceScroll = useRef<number | null>(null)
   const sourceOrigin = useRef<HTMLElement | null>(null)
   const graphOrigin = useRef<HTMLElement | null>(null)
-  const historyAssociationVersion = useRef<number | undefined>(ASSOCIATION_VERSION)
-  const nodeDetailRef = useRef<HTMLDivElement>(null)
   const graphLoadRef = useRef<AbortController | null>(null)
   const suggestionsLoadRef = useRef<AbortController | null>(null)
   const queryAbortRef = useRef<AbortController | null>(null)
@@ -195,12 +177,10 @@ export default function App() {
     sourceScroll.current = null
     sourceOrigin.current = null
     setActiveSource(null)
-    setEvidenceState(null)
-    setEditMode(false)
+    setHasGraphNodes(false)
     setMessagesLoadedFor(null)
     setMessages([])
     dispatchGraph({ type: 'reset', workspaceId: activeWorkspaceId() })
-    setSelectedNodeId(null)
   }, [cancelGraphLoad, cancelActiveQuery])
 
   const showClearedWorkspace = useCallback((id: string) => {
@@ -310,36 +290,21 @@ export default function App() {
   }, [canConnect, resetLoadedData])
 
   // ---------------------------------------------------------------------------
-  // Graph + suggestions. Each load supersedes (aborts) the previous one so a
-  // slow, stale response can never overwrite a newer graph or a clear.
-  // ---------------------------------------------------------------------------
-  const loadGraph = useCallback((edit?: Partial<GraphChangedDetail> | null) => {
-    const ownerWorkspace = activeWorkspaceId()
-    dispatchGraph({ type: 'refresh', workspaceId: ownerWorkspace, edit })
+  // Only the editor loads the complete graph. The reading start page needs its existence.
+  const loadGraphSummary = useCallback(() => {
+    const owner = activeWorkspaceId()
     graphLoadRef.current?.abort()
-    const controller = new AbortController()
-    graphLoadRef.current = controller
-    return apiJson<GraphData>('/api/graph', { signal: controller.signal, cache: 'no-store', workspaceId: ownerWorkspace })
-      .then(async (data) => {
-        const normalized = await normalizeGraphConnections(data)
-        if (controller.signal.aborted || activeWorkspaceId() !== ownerWorkspace) return
-        // Old inverse operations can refer to removed parallel edge identities.
-        if (historyAssociationVersion.current !== normalized.association_version) resetGraphHistory()
-        historyAssociationVersion.current = normalized.association_version
+    const request = new AbortController()
+    graphLoadRef.current = request
+    return apiJson<{ has_nodes: boolean }>('/api/graph/summary', { workspaceId: owner, signal: request.signal, cache: 'no-store' })
+      .then(summary => {
+        if (request.signal.aborted || activeWorkspaceId() !== owner) return
+        setHasGraphNodes(summary.has_nodes)
         setGraphError(null)
-        dispatchGraph({ type: 'loaded', workspaceId: ownerWorkspace, graph: normalized })
-        setSelectedNodeId((id) => id && normalized.nodes.some((node) => node.id === id) ? id : null)
-        if (!edit?.positionOnly || edit.workspaceId !== ownerWorkspace) setEvidenceVersion(version => version + 1)
-        return true
       })
-      .catch((err) => {
-        if (!controller.signal.aborted && !isAbortError(err)) {
-          setGraphError(errorMessage(err))
-        }
-        return false
-      })
+      .catch(error => { if (!request.signal.aborted && !isAbortError(error)) setGraphError(errorMessage(error)) })
       .finally(() => {
-        if (graphLoadRef.current === controller) {
+        if (graphLoadRef.current === request) {
           graphLoadRef.current = null
           setIsGraphLoading(false)
         }
@@ -362,9 +327,9 @@ export default function App() {
   const clearChat = () => {
     cancelActiveQuery()
     setMessages([])
-    dispatchGraph({ type: 'clearChat' })
+    dispatchGraph({ type: 'reset', workspaceId: activeWorkspaceId() })
+    setGraphVisit(value => value + 1)
     setGraphScope('full')
-    setSelectedNodeId(null)
   }
 
   const workspace = useWorkspaceSession(canConnect, hosted, {
@@ -379,11 +344,12 @@ export default function App() {
       resetGraphHistory()
     },
     restored(id, savedMessages) {
+      dispatchGraph({ type: 'reset', workspaceId: id })
       setMessages(savedMessages)
       setMessagesLoadedFor(id)
       setHasMaterials(hasCachedMaterials())
       setIsGraphLoading(true)
-      loadGraph()
+      loadGraphSummary()
       loadSuggestions()
     },
   })
@@ -394,16 +360,20 @@ export default function App() {
     const graphChanged = (event: Event) => {
       if (!isReady) return
       const detail = (event as CustomEvent<Partial<GraphChangedDetail> | null | undefined>).detail
-      loadGraph(detail)
+      if (detail?.workspaceId && detail.workspaceId !== workspaceId) return
+      if (detail?.positionOnly && detail.workspaceId === workspaceId) {
+        if (detail.graph) dispatchGraph({ type: 'positions', workspaceId, nodes: detail.graph.nodes })
+        return
+      }
+      dispatchGraph({ type: 'reset', workspaceId })
+      setGraphRevision(value => value + 1)
+      loadGraphSummary()
     }
-    const assetsChanged = () => {
-      setHasMaterials(hasCachedMaterials())
-      setEvidenceVersion((version) => version + 1)
-    }
+    const assetsChanged = () => setHasMaterials(hasCachedMaterials())
     window.addEventListener('lumin-graph-changed', graphChanged)
     window.addEventListener('lumin-assets-updated', assetsChanged)
     return () => { window.removeEventListener('lumin-graph-changed', graphChanged); window.removeEventListener('lumin-assets-updated', assetsChanged) }
-  }, [isReady, loadGraph])
+  }, [isReady, loadGraphSummary, workspaceId])
 
   useEffect(() => {
     if (!workspaceId || messagesLoadedFor !== workspaceId) return
@@ -445,9 +415,9 @@ export default function App() {
   const refreshCommittedIngest = useCallback((jobId: string) => {
     if (observedIngestCommits.current.has(jobId)) return
     observedIngestCommits.current.add(jobId)
-    loadGraph()
+    window.dispatchEvent(new Event('lumin-graph-changed'))
     loadSuggestions()
-  }, [loadGraph, loadSuggestions])
+  }, [loadSuggestions])
 
   useEffect(() => {
     if (!pollingJobId || !isReady) return
@@ -566,49 +536,12 @@ export default function App() {
     if (!activeSource && sourceScroll.current !== null) {
       if (feedRef.current) feedRef.current.scrollTop = sourceScroll.current
       const origin = sourceOrigin.current
-      const target = origin?.isConnected ? origin : nodeDetailRef.current ?? feedRef.current
+      const target = origin?.isConnected ? origin : document.querySelector<HTMLElement>('.graph-node-inspector') ?? feedRef.current
       target?.focus({ preventScroll: true })
       sourceOrigin.current = null
       sourceScroll.current = null
     }
   }, [activeSource])
-
-  // ---------------------------------------------------------------------------
-  // Selection — only the id is stored; the node itself is always read from the
-  // latest graph so edits are reflected immediately.
-  // ---------------------------------------------------------------------------
-  const selectedNode = useMemo(
-    () => (selectedNodeId ? graph.nodes.find((n) => n.id === selectedNodeId) ?? null : null),
-    [graph.nodes, selectedNodeId],
-  )
-
-  const handleNodeClick = (node: GraphNode) => {
-    setSelectedNodeId((prev) => (prev === node.id ? null : node.id))
-  }
-
-  // Fetch the rich detail (including the evidence trail joined from SQLite)
-  // whenever the selected node changes or is edited.
-  useEffect(() => {
-    if (!selectedNodeId || !isReady) return
-    const controller = new AbortController()
-    const settle = (evidence: EvidenceChunk[]) =>
-      setEvidenceState({ nodeId: selectedNodeId, version: evidenceVersion, evidence })
-    apiJson<{ evidence?: EvidenceChunk[] }>(`/api/graph/node/${encodeURIComponent(selectedNodeId)}`, {
-      signal: controller.signal,
-    })
-      .then((data) => {
-        if (!controller.signal.aborted) settle(data.evidence ?? [])
-      })
-      .catch((err) => {
-        if (!controller.signal.aborted && !isAbortError(err)) settle([])
-      })
-    return () => controller.abort()
-  }, [selectedNodeId, evidenceVersion, isReady])
-
-  const selectedNodeEvidence = evidenceForNode(evidenceState, selectedNodeId, evidenceVersion)
-  const selectedNodeLoading =
-    selectedNodeId !== null &&
-    (!evidenceState || evidenceState.nodeId !== selectedNodeId || evidenceState.version !== evidenceVersion)
 
   const handleQuery = async (query: string) => {
     if (!isReady) return
@@ -686,55 +619,17 @@ export default function App() {
     setAuthPhase('locked')
   }
 
-  // ---------------------------------------------------------------------------
-  // Graph edit handlers
-  // ---------------------------------------------------------------------------
-
-  const handleAddNode = async (payload: AddNodePayload) => {
-    if (!isReady) return
-    try { await applyGraphOps([{ op: 'add_node', node: { ...payload, id: crypto.randomUUID() } }]) }
-    catch (error) { setStorageError(errorMessage(error)) }
-  }
-
-  const handleDeleteNode = async (id: string) => {
-    if (!isReady) return
-    try { await applyGraphOps([{ op: 'delete_node', id }]); setSelectedNodeId(null) }
-    catch (error) { setStorageError(errorMessage(error)) }
-  }
-
-  const handleUpdateNode = async (id: string, updates: Record<string, unknown>) => {
-    if (!isReady) return
-    const ownerWorkspace = activeWorkspaceId()
-    const generation = workspaceGeneration(ownerWorkspace)
-    await applyGraphOps([{ op: 'update_node', id, updates }])
-    if (ownerWorkspace !== activeWorkspaceId() || generation !== workspaceGeneration(ownerWorkspace)) return
-    dispatchGraph({ type: 'patchNode', workspaceId: ownerWorkspace, nodeId: id, updates })
-    setEvidenceVersion((version) => version + 1)
-  }
-
-  const handleConnectNodes = async (source: string, target: string, relation: string) => {
-    if (!isReady) return
-    try { await applyGraphOps([{ op: 'add_edge', edge: { source, target, relation } }]) }
-    catch (error) { setStorageError(errorMessage(error)) }
-  }
-
-  const handleDeleteEdge = async (source: string, relation: string, target: string) => {
-    if (!isReady) return
-    try { await applyGraphOps([{ op: 'delete_edge', source, relation, target }]) }
-    catch (error) { setStorageError(errorMessage(error)) }
-  }
-
   const openGraph = (scope: GraphTab, answerId?: string) => {
     if (document.activeElement instanceof HTMLElement) graphOrigin.current = document.activeElement
     if (answerId) dispatchGraph({ type: 'select', workspaceId, answerId })
-    setSelectedNodeId(null)
     setGraphScope(scope)
+    setGraphVisit(value => value + 1)
+    setFullscreen(true)
     setGraphOpen(true)
   }
   const closeGraph = () => {
     setGraphOpen(false)
     setFullscreen(false)
-    setEditMode(false)
   }
   useLayoutEffect(() => {
     const origin = graphOrigin.current
@@ -743,10 +638,10 @@ export default function App() {
     target?.focus({ preventScroll: true })
     graphOrigin.current = null
   }, [graphOpen])
-  const graphOverlay = graphOpen && (narrowViewport || fullscreen)
-  const graphIds = useMemo(() => new Set(answerGraph.base?.nodes.map(node => node.id)), [answerGraph.base])
+  const graphOverlay = graphOpen && isReady && (narrowViewport || fullscreen)
+  const answerIds = (answerGraph.selectedId && answerGraph.traces.get(answerGraph.selectedId)) || noHops
   const needsProvider = hosted && !providerReady && authPhase === 'ready'
-  const populated = hasMaterials || graphIds.size > 0 || suggestions.length > 0
+  const populated = hasMaterials || hasGraphNodes || suggestions.length > 0
   const composer = <QueryInput
     onSubmit={handleQuery}
     options={querySettings}
@@ -785,11 +680,13 @@ export default function App() {
   }
 
   return (
-    <div className="lumin-shell">
+    <div className="lumin-shell" style={{ '--reading-scale': readingSize / 100 } as CSSProperties}>
       <div inert={graphOverlay} className="workspace-top">
         <WorkspaceToolbar
           disabled={!isReady}
           canLeaveFailedSelection={workspace.canLeaveFailedSelection && !clearing}
+          readingSize={readingSize}
+          onReadingSizeChange={setReadingSize}
           onSettings={() => setSettingsOpen(true)}
           onAddMaterials={() => setUploadOpen(true)}
           onToggleGraph={() => graphOpen ? closeGraph() : openGraph('full')}
@@ -800,7 +697,7 @@ export default function App() {
         />
         {workspace.error && <div role="alert" className="workspace-notice">{workspace.error}<button onClick={workspace.retry}>Retry workspace restore</button></div>}
         {storageError && <div role="alert" className="workspace-notice">{storageError}<button onClick={() => setStorageError(null)}>Dismiss</button></div>}
-        {graphError && <div role="alert" className="workspace-notice">Could not load the graph. {graphError}<button onClick={() => loadGraph()}>Retry graph</button></div>}
+        {graphError && <div role="alert" className="workspace-notice">Could not load the graph. {graphError}<button onClick={() => loadGraphSummary()}>Retry graph</button></div>}
         {ingestJob && <div role={ingestJob.failed ? 'alert' : 'status'} className="workspace-notice">{ingestJob.stage}</div>}
       </div>
 
@@ -815,7 +712,7 @@ export default function App() {
                   {turn.map(message => {
                     const hops = answerGraph.traces.get(message.id)
                     return <div id={`turn-${message.id}`} key={message.id} className={`reading-turn reading-turn--${message.role}`}>
-                      <MessageBubble message={message} onViewGraph={hops?.some(id => graphIds.has(id)) ? () => openGraph('subgraph', message.id) : undefined} />
+                      <MessageBubble message={message} onViewGraph={hops?.length ? () => openGraph('subgraph', message.id) : undefined} />
                     </div>
                   })}
                   {loading && index === exchanges.length - 1 && <p role="status" className="reading-status">Searching your materials…</p>}
@@ -826,50 +723,13 @@ export default function App() {
           {messages.length > 0 && <div className="reading-composer"><div className="reading-composer-inner">{composer}</div></div>}
         </main>
 
-        {graphOpen && <aside aria-label="Knowledge graph" className={`graph-inspector${maximized ? ' graph-inspector--wide' : ''}${fullscreen ? ' graph-inspector--full' : ''}`}>
-          {isGraphLoading && <p className="reading-status" role="status">Loading graph…</p>}
+        {graphOpen && isReady && <aside aria-label="Knowledge graph" className={`graph-inspector${maximized ? ' graph-inspector--wide' : ''}${fullscreen ? ' graph-inspector--full' : ''}`}>
           <Suspense fallback={<p className="reading-status" role="status">Opening graph…</p>}>
-            <GraphPanel
-              key={workspaceId}
-              graph={graph}
-              scope={graphScope}
-              onScopeChange={scope => {
-                setGraphScope(scope)
-                if (scope === 'subgraph' && !selectedNode?.highlighted) setSelectedNodeId(null)
-              }}
-              onClose={closeGraph}
-              onNodeClick={handleNodeClick}
-              selectedNodeId={selectedNode?.id ?? null}
-              active={!activeSource}
-              maximized={maximized}
-              onMaximize={() => setMaximized(value => !value)}
-              fullscreen={fullscreen}
-              onFullscreen={() => setFullscreen(value => !value)}
-              editMode={editMode && isReady}
-              onEditModeChange={setEditMode}
-              onAddNode={handleAddNode}
-              onConnectNodes={handleConnectNodes}
-              onViewDetails={id => {
-                setSelectedNodeId(id)
-                window.requestAnimationFrame(() => nodeDetailRef.current?.focus({ preventScroll: true }))
-              }}
-            />
+            <WorkspaceGraph key={`${workspaceId}-${graphVisit}`} workspaceId={workspaceId} revision={graphRevision}
+              scope={graphScope} onScopeChange={setGraphScope} answerIds={answerIds} readingSize={readingSize}
+              active={!activeSource} maximized={maximized} fullscreen={fullscreen}
+              onClose={closeGraph} onMaximize={() => setMaximized(value => !value)} onFullscreen={() => setFullscreen(value => !value)} />
           </Suspense>
-          {selectedNode && <div ref={nodeDetailRef} className="graph-node-inspector" tabIndex={-1} aria-label={selectedNode.name}>
-            <NodeDetailPanel
-              key={selectedNode.id}
-              node={selectedNode}
-              edges={graph.edges}
-              allNodes={graph.nodes}
-              evidence={selectedNodeEvidence}
-              evidenceLoading={selectedNodeLoading}
-              onClose={() => setSelectedNodeId(null)}
-              editMode={editMode && isReady}
-              onDeleteNode={handleDeleteNode}
-              onDeleteEdge={handleDeleteEdge}
-              onUpdateNode={handleUpdateNode}
-            />
-          </div>}
         </aside>}
       </div>
 

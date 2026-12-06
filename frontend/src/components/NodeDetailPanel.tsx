@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import type { GraphNode, GraphEdge, EvidenceChunk } from '../types'
 import { useTheme } from '../theme'
 import RichText from './LazyRichText'
@@ -15,6 +15,7 @@ interface Props {
   allNodes: GraphNode[]
   evidence: EvidenceChunk[]
   evidenceLoading?: boolean
+  evidenceNavigation?: ReactNode
   onClose: () => void
   editMode?: boolean
   onDeleteNode?: (nodeId: string) => void
@@ -65,6 +66,7 @@ export default function NodeDetailPanel({
   allNodes,
   evidence,
   evidenceLoading = false,
+  evidenceNavigation,
   onClose,
   editMode = false,
   onDeleteNode,
@@ -310,11 +312,11 @@ export default function NodeDetailPanel({
       ) : node.summary ? (
         <RichText
           text={node.summary}
-          className={`text-xs leading-relaxed mb-3 prose-sm ${isDark ? 'text-slate-300' : 'text-slate-600'}`}
+          className={`node-reading-text leading-relaxed mb-3 prose-sm ${isDark ? 'text-slate-300' : 'text-slate-600'}`}
         />
       ) : null}
 
-      {node.node_type === 'note' && (isEditing ? <div className="mb-4 space-y-2"><label className="block text-xs text-slate-500">Note · Markdown, LaTeX and [[wikilinks]]</label><textarea aria-label="Note body" value={draft.body} onChange={(event) => setDraft((previous) => ({ ...previous, body: event.target.value }))} className={`${inputCls} min-h-36 resize-y font-mono`} /><p className="text-[10px] uppercase text-slate-500">Live preview</p><RichText text={draft.body} className="text-xs rounded-lg border border-slate-500/20 p-3" /></div> : <RichText text={node.body ?? ''} className="text-xs leading-relaxed mb-4" />)}
+      {node.node_type === 'note' && (isEditing ? <div className="mb-4 space-y-2"><label className="block text-xs text-slate-500">Note · Markdown, LaTeX and [[wikilinks]]</label><textarea aria-label="Note body" value={draft.body} onChange={(event) => setDraft((previous) => ({ ...previous, body: event.target.value }))} className={`${inputCls} min-h-36 resize-y font-mono`} /><p className="text-[10px] uppercase text-slate-500">Live preview</p><RichText text={draft.body} className="text-xs rounded-lg border border-slate-500/20 p-3" /></div> : <RichText text={node.body ?? ''} className="node-reading-text leading-relaxed mb-4" />)}
       {isEditing && node.node_type === 'content' && <div className="mb-3"><p className="text-[10px] uppercase text-slate-500 mb-1">Live preview</p><RichText text={draft.summary} className="text-xs border border-slate-500/20 rounded-lg p-2" /></div>}
       {isEditing && node.node_type === 'content' ? (
         <div className="mb-4">
@@ -444,7 +446,7 @@ export default function NodeDetailPanel({
       {connections.length > 0 && (
         <div className="space-y-1 mb-3">
           <p className={`text-[10px] uppercase tracking-wider font-medium ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
-            Connections
+            {editMode ? 'Connections' : 'Connections in this view'}
           </p>
           {connections.map((e) => {
             const otherId = e.source === node.id ? e.target : e.source
@@ -472,11 +474,12 @@ export default function NodeDetailPanel({
         <p className={`text-xs mb-1.5 font-semibold uppercase tracking-wider ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
           Sources
         </p>
+        {evidenceNavigation}
         {evidenceLoading && evidence.length === 0 ? (
           <p className={`text-xs italic ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>Loading…</p>
         ) : evidence.length === 0 ? (
           <p className={`text-xs italic ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
-            No sources linked to this node.
+            {evidenceNavigation ? 'No passages are available on this page.' : 'No sources linked to this node.'}
           </p>
         ) : (
           groupEvidenceBySource(evidence).map(([source, chunks]) => (
@@ -530,9 +533,9 @@ function SourceCard({
             <li key={chunk.id} className={`${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
               <div className="flex items-baseline gap-1.5">
                 {locator && <span className="text-xs shrink-0">{locator}</span>}
-                {!expanded && <span className="line-clamp-2 text-[11px] leading-snug">{full.text}</span>}
+                {!expanded && <span className="line-clamp-2 node-reading-text leading-snug">{full.text}</span>}
               </div>
-              {expanded && <RichText text={full.text} className="text-xs leading-relaxed whitespace-pre-wrap mt-2" />}
+              {expanded && <RichText text={full.text} className="node-reading-text leading-relaxed whitespace-pre-wrap mt-2" />}
               <button aria-expanded={expanded} className="mt-1 text-[11px] underline underline-offset-2" onClick={() => setExpandedChunkId(expanded ? null : chunk.id)}>{expanded ? 'Collapse passage' : 'Show full passage'}</button>
               <button className="mt-1 ml-3 text-[11px] underline underline-offset-2" onClick={(event) => { event.currentTarget.focus({ preventScroll: true }); openSourceEvidence(chunk) }}>View in source</button>
             </li>

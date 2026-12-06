@@ -151,16 +151,22 @@ def rerank(
         # without blocking graph reads, edits, or upload publication.
         with reserve_model_resource(_inference_lock):
             ce = _get_cross_encoder(model_name)
-        texts = [chunk.text for chunk in chunks]
-        raw_scores: list = []
+        # The cross-encoder scores text pairs. Multiple source IDs can cite
+        # identical text, and similarly sized pairs need less padding per batch.
+        texts = list(dict.fromkeys(chunk.text for chunk in chunks))
+        if len(texts) > RERANK_BATCH_SIZE:
+            texts.sort(key=len)
+        scores_by_text = {}
         # Release both locks between bounded batches so no reservation spans
         # every candidate; model lock first, shared native gate second.
         for start in range(0, len(texts), RERANK_BATCH_SIZE):
             batch = texts[start:start + RERANK_BATCH_SIZE]
             with reserve_model_resource(_inference_lock), reserve_native_inference():
-                raw_scores.extend(ce.rerank(query, batch, batch_size=RERANK_BATCH_SIZE))
-        if len(raw_scores) != len(chunks) or not all(math.isfinite(float(score)) for score in raw_scores):
-            raise ValueError("Reranker returned invalid scores.")
+                for text, raw in zip(batch, ce.rerank(query, batch, batch_size=RERANK_BATCH_SIZE), strict=True):
+                    score = float(raw)
+                    if not math.isfinite(score):
+                        raise ValueError("Reranker returned a non-finite score.")
+                    scores_by_text[text] = round(_sigmoid(score), 4)
     except ModelResourcesBusy:
         # Contention is retryable; never mistake it for "no relevant passage".
         raise
@@ -168,8 +174,8 @@ def rerank(
         return _degraded(chunks, exc, min_relevancy, max_sources)
 
     scored: list[tuple[Chunk, float]] = []
-    for chunk, raw in zip(chunks, raw_scores):
-        sig = round(_sigmoid(float(raw)), 4)
+    for chunk in chunks:
+        sig = scores_by_text[chunk.text]
         annotated = chunk.model_copy(
             update={"metadata": {**chunk.metadata, "relevancy_score": sig}}
         )

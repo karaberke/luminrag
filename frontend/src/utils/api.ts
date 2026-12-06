@@ -179,7 +179,8 @@ export async function apiFetch(path: string, options: ApiFetchOptions = {}): Pro
       res = await fetch(apiUrl(path), { ...init, headers: finalHeaders, credentials: 'include' })
     }
   }
-  if (res.ok && ['POST', 'PATCH', 'DELETE', 'PUT'].includes(init.method ?? '') && !skipHydrate && typeof window !== 'undefined') {
+  const writesWorkspace = ['POST', 'PATCH', 'DELETE', 'PUT'].includes(init.method ?? '') && path.split('?')[0] !== '/api/graph/explore'
+  if (res.ok && writesWorkspace && !skipHydrate && typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('lumin-workspace-mutated', { detail: workspaceId }))
   }
   if (!skipAuthCheck && (res.status === 401 || res.status === 403)) {

@@ -1,8 +1,8 @@
 import type Sigma from 'sigma'
-import type { Dimensions } from 'sigma/types'
+import type { Coordinates, Dimensions } from 'sigma/types'
 
 /** Freeze a fresh extent only on topology/layout changes or the explicit Fit action. */
-export function fitGraphBounds(renderer: Sigma, { animate = !globalThis.window?.matchMedia?.('(prefers-reduced-motion: reduce)').matches, preserveScale = false }: { animate?: boolean; preserveScale?: boolean } = {}): boolean {
+export function fitGraphBounds(renderer: Sigma, { animate = !globalThis.window?.matchMedia?.('(prefers-reduced-motion: reduce)').matches, preserveScale = false, extraPoints }: { animate?: boolean; preserveScale?: boolean; extraPoints?: Iterable<Coordinates> } = {}): boolean {
   const container = renderer.getContainer()
   // Sigma substitutes a 1x1 stage for hidden containers. Never freeze a fitted
   // extent against that fallback: wait until the panel has real dimensions.
@@ -39,6 +39,10 @@ export function fitGraphBounds(renderer: Sigma, { animate = !globalThis.window?.
     minX = Math.min(minX, attributes.x); maxX = Math.max(maxX, attributes.x)
     minY = Math.min(minY, attributes.y); maxY = Math.max(maxY, attributes.y)
   })
+  if (extraPoints) for (const { x, y } of extraPoints) {
+    minX = Math.min(minX, x); maxX = Math.max(maxX, x)
+    minY = Math.min(minY, y); maxY = Math.max(maxY, y)
+  }
   if (!Number.isFinite(minX)) return false
   const margin = Math.max(maxX - minX, maxY - minY, 1) * 0.12
   renderer.setCustomBBox({ x: [minX - margin, maxX + margin], y: [minY - margin, maxY + margin] })
@@ -47,9 +51,9 @@ export function fitGraphBounds(renderer: Sigma, { animate = !globalThis.window?.
     camera.cancelAnimation()
     camera.setState({ x: 0.5, y: 0.5, ratio: 1, angle: 0 })
   }
-  // setCustomBBox only schedules a render in Sigma4; refresh rebuilds the
-  // coordinate normalization and label grid for the new extent and viewport.
-  renderer.refresh()
+  // Reindex positions and labels for the new extent. The graph attributes and
+  // edges have not changed, so their cached styles and GPU buffers remain valid.
+  renderer.refresh({ partialGraph: {} })
   if (animate) void camera.reset({ duration: 200 })
   return true
 }

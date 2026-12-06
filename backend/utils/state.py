@@ -64,7 +64,7 @@ def locked(fn: Callable[..., T]) -> Callable[..., T]:
     # module globals; publish a signature with annotations already resolved
     # in the wrapped function's own module.
     try:
-        hints = typing.get_type_hints(fn)
+        hints = typing.get_type_hints(fn, include_extras=True)
         sig = inspect.signature(fn)
         wrapper.__signature__ = sig.replace(
             parameters=[

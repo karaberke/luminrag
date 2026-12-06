@@ -41,6 +41,19 @@ LUMIN_HOSTED=1 .venv/bin/python -m backend
 
 In a second terminal, run `pnpm --dir frontend dev --host 127.0.0.1`. The PowerShell launcher below is for Windows.
 
+## Native acceleration
+
+Docker includes the Rust library used for retrieval and concept graph queries. A source checkout uses the Python fallback until you build the library. To enable it on Windows, macOS or Linux, install Rust with the native linker for the same architecture as your Python interpreter. On Windows, the MSVC toolchain uses the Visual Studio C++ Build Tools. [Rust installation guide](https://www.rust-lang.org/tools/install)
+
+Run these commands from the repository root in PowerShell or a POSIX shell. They use the same compiler version as the Docker build.
+
+```sh
+rustup toolchain install 1.91.1 --profile minimal
+cargo +1.91.1 build --release --locked --offline --manifest-path native/Cargo.toml
+```
+
+Restart the backend to load the library from `native/target/release/`. Rebuild it after pulling changes to `native/`.
+
 ## Installation notes
 
 Keep the virtual environment isolated: `.venv/pyvenv.cfg` must say `include-system-site-packages = false`. Use `requirements.lock` instead of `requirements-hosted.lock` for self-hosted audio/video and the test dependencies. The optional `requirements-av.lock` and `requirements-ner.lock` include their complete dependency sets. All locks include hashes and platform markers for supported Windows/Linux Python versions; the adjacent `.txt` files are their maintained inputs. Container bases use immutable digests. Retrieval models are allowlisted in `backend/utils/model_manifest.json`; adding a different model requires recording its immutable revision and verified file hashes there. ONNX Runtime telemetry is disabled before model or parser initialization.

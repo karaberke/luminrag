@@ -15,6 +15,7 @@ const GraphCanvas = lazy(() => import('./graph/GraphCanvas'))
 
 interface Props {
   scope?: GraphTab
+  readingSize?: number
   onScopeChange?: (scope: GraphTab) => void
   onClose?: () => void
   graph: GraphData; onNodeClick: (node: GraphNode) => void; selectedNodeId: string | null
@@ -31,7 +32,7 @@ const CONNECTION_TYPES = [
 ]
 const NODE_TYPES: NodeType[] = ['topic', 'subtopic', 'content', 'note']
 
-export default function GraphPanel({ graph, scope, onScopeChange, onClose, onNodeClick, selectedNodeId, maximized, onMaximize, fullscreen,
+export default function GraphPanel({ graph, scope, readingSize = 100, onScopeChange, onClose, onNodeClick, selectedNodeId, maximized, onMaximize, fullscreen,
   onFullscreen, editMode = false, onEditModeChange, onAddNode, onConnectNodes, onViewDetails, active = true }: Props) {
   const { theme } = useTheme()
   const dark = theme === 'dark'
@@ -226,18 +227,18 @@ export default function GraphPanel({ graph, scope, onScopeChange, onClose, onNod
       {onEditModeChange && <button type="button" className={`${button} graph-trailing`} aria-pressed={editMode} onClick={toggleEditing}>{editMode ? 'Done' : 'Edit'}</button>}
     </header>
     <div className="graph-tools">
-      <div className="graph-scopes" role="group" aria-label="Graph scope">
+      {(!editMode || onScopeChange) && <div className="graph-scopes" role="group" aria-label="Graph scope">
         <button type="button" aria-pressed={tab === 'full'} onClick={() => selectScope('full')}>Full graph</button>
         <button type="button" aria-pressed={tab === 'subgraph'} disabled={!hasGraphTrace && tab !== 'subgraph'} onClick={() => selectScope('subgraph')}>This answer</button>
-      </div>
+      </div>}
       <button type="button" className={`${button} graph-trailing`} disabled={!visibleNodes.length}
         onClick={() => { if (rendererRef.current) fitGraphBounds(rendererRef.current, { preserveScale: true }) }}>Fit</button>
       <details className="graph-options" ref={optionsRef} onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); closeOptions() } }}
         onBlur={(event) => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget as Node)) event.currentTarget.open = false }}>
         <summary className={button} aria-label="More graph options">More</summary>
         <div className="graph-options-body">
-          {onMaximize && <button type="button" className="graph-widen" onClick={() => { onMaximize(); closeOptions() }}>{maximized ? 'Narrow panel' : 'Widen panel'}</button>}
-          {onFullscreen && <button type="button" className="graph-widen" onClick={() => { onFullscreen(); closeOptions() }}>{fullscreen ? 'Exit full screen' : 'Full screen'}</button>}
+          {onMaximize && !fullscreen && <button type="button" className="graph-widen" onClick={() => { onMaximize(); closeOptions() }}>{maximized ? 'Narrow panel' : 'Widen panel'}</button>}
+          {onFullscreen && <button type="button" className="graph-widen" onClick={() => { onFullscreen(); closeOptions() }}>{fullscreen ? 'Show beside conversation' : 'Full screen'}</button>}
           <button type="button" disabled={!graph.nodes.length} onClick={collapseTopics}>{effectiveCollapsed.size ? 'Expand topics' : 'Collapse topics'}</button>
           <label>Node spacing <input type="range" aria-label="Graph spacing" min="0.3" max="3" step="0.1" value={spacing}
             onChange={(event) => setSpacing(Number(event.target.value))} onPointerUp={commitSpacing} onKeyUp={commitSpacing} onBlur={commitSpacing} /></label>
@@ -285,7 +286,7 @@ export default function GraphPanel({ graph, scope, onScopeChange, onClose, onNod
         ? <div className="graph-empty"><p>Add materials or create your first note to start a graph.</p>
           {editMode && <button className={button} onClick={() => newNote()}>New note</button>}</div>
         : <Suspense fallback={<div className="graph-empty">Loading graph…</div>}>
-          <GraphCanvas data={graph} dark={dark} editMode={editMode} selectedNodeId={selectedNodeId} hiddenIds={hiddenIds}
+          <GraphCanvas data={graph} dark={dark} labelScale={readingSize / 100} editMode={editMode} selectedNodeId={selectedNodeId} hiddenIds={hiddenIds}
             selectedIds={selectedIds} onLassoChange={setLassoIds}
             neighborMode={neighborMode && !!pickedNode} spacing={committedSpacing} layoutRevision={layoutRevision} active={active}
             onNodeClick={clickNode} onContext={openContext} onConnect={beginConnect} rendererRef={rendererRef} />

@@ -125,6 +125,8 @@ yarn-error.log*
 .pnpm-store/
 
 # Build output
+native/target/
+backend/*lumin_native.*
 frontend/dist/
 frontend/build/
 frontend/out/

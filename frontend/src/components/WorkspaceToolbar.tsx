@@ -4,6 +4,7 @@ import { exportWorkspace, switchWorkspace } from '../utils/workspaces'
 import { errorMessage } from '../utils/api'
 import BrandMark from './BrandMark'
 import { useTheme } from '../theme'
+import { readingSizes } from '../hooks/useReadingSize'
 import './controls.css'
 
 type Props = {
@@ -12,6 +13,8 @@ type Props = {
   onSettings: () => void
   onAddMaterials: () => void
   onToggleGraph: () => void
+  readingSize: number
+  onReadingSizeChange: (size: number) => void
   graphOpen: boolean
   onClearConversation: () => void
   onClearKnowledgeBase: () => void
@@ -27,6 +30,8 @@ export default function WorkspaceToolbar({
   onAddMaterials,
   onToggleGraph,
   graphOpen,
+  readingSize,
+  onReadingSizeChange,
   onClearConversation,
   onClearKnowledgeBase,
   onDisconnect,
@@ -266,6 +271,11 @@ export default function WorkspaceToolbar({
 
             {openMenu === 'more' && (
               <div id={morePanelId} role="region" aria-label="More options" className="reader-panel reader-panel-end">
+                <label className="reader-menu-item reader-type-size">Reading size
+                  <select aria-label="Reading text size" value={readingSize} onChange={event => onReadingSizeChange(Number(event.target.value))}>
+                    {readingSizes.map(size => <option key={size} value={size}>{size}%</option>)}
+                  </select>
+                </label>
                 <button className="reader-menu-item" onClick={() => runExternalAction(onSettings)}>AI settings</button>
                 <button className="reader-menu-item" onClick={() => runExternalAction(toggleTheme)}>
                   {theme === 'dark' ? 'Light theme' : 'Dark theme'}
