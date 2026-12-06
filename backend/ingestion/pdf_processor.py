@@ -33,7 +33,7 @@ from backend.utils.ingestion_limits import (
     check_document_pages, check_image_dimensions, check_pdf_file,
 )
 from backend.utils.processes import publish_parser_assets, run_parser
-from backend.utils.chunking import _hard_split, _split_section
+from backend.utils.chunking import _split_section
 
 logger = logging.getLogger(__name__)
 

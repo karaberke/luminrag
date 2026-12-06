@@ -58,27 +58,6 @@ def _extract_title(text: str) -> str | None:
     return None
 
 
-def _process_page(
-    page: fitz.Page,
-    page_number: int,
-    source_id: str,
-    slide_dir: Path,
-    captioner: BaseCaptioner,
-    dpi: int,
-) -> Chunk | None:
-    """
-    Convert one PDF page into a Chunk.
-    Returns None if the page has no text and captioning fails.
-    """
-    text = page.get_text().strip()
-
-    # Render and caption
-    img_path = slide_dir / f"slide_{page_number:04d}.jpg"
-    _render_page(page, img_path, dpi)
-
-    return _assemble_slide(text, img_path, page_number, source_id, captioner)
-
-
 def _assemble_slide(text: str, img_path: Path, page_number: int, source_id: str,
                     captioner: BaseCaptioner) -> Chunk | None:
 

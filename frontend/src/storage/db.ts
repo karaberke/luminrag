@@ -143,11 +143,6 @@ async function originalRecords(files: File[], workspaceId: string): Promise<RawF
   }))
 }
 
-export async function saveOriginals(files: File[], workspaceId = activeId): Promise<void> {
-  await db.rawFiles.bulkPut(await originalRecords(files, workspaceId))
-  if (workspaceId === activeId) await preloadSources()
-}
-
 /** The browser releases this cross-tab admission lease even if its tab closes. */
 export async function withOriginalsLock<T>(workspaceId: string, operation: () => Promise<T>, recoverInterrupted = false): Promise<T> {
   if (!navigator.locks) throw new Error('This browser cannot safely coordinate uploads. Open LuminRAG over HTTPS in a current browser.')

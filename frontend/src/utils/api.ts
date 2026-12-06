@@ -61,12 +61,6 @@ export function isAuthError(e: unknown): boolean {
   return e instanceof ApiError && (e.status === 401 || e.status === 403)
 }
 
-/** Network failures, timeouts, rate limits and 5xx are worth retrying; other HTTP errors are not. */
-export function isRetryableError(e: unknown): boolean {
-  if (!(e instanceof ApiError)) return !isAbortError(e)
-  return e.status === 408 || e.status === 429 || e.status >= 500
-}
-
 export function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e)
 }

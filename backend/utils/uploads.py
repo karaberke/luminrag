@@ -4,7 +4,7 @@ Upload safety helpers shared by the multipart and S3 ingest paths.
   - one allowlist of supported extensions + content types (PDF/image/audio/video)
   - filename sanitisation and a deterministic per-filename source identity
   - bounded streaming copies (never read a whole upload into memory)
-  - per-job staging directories and atomic commit into raw/<source_id>/<file>
+  - per-job staging directories and cleanup of temporary processor output
   - safe lookup of persisted raw sources for serving
   - an in-process registry of server-issued S3 upload keys
 """
@@ -328,28 +328,6 @@ def remove_staging(job_dir: Path, staging_root: Path) -> None:
     if target == root or root not in target.parents or job_dir.is_symlink():
         return
     shutil.rmtree(target, ignore_errors=True)
-
-
-def commit_raw_source(staged: Path, raw_dir: Path, source_id: str, filename: str) -> Path:
-    """
-    Atomically publish a parsed staged file as raw/<source_id>/<filename>.
-    Returns the persisted absolute path.
-    """
-    if not is_safe_source_id(source_id) or sanitize_filename(filename) != filename:
-        raise UploadRejected("Unsafe source identity.")
-    raw_root = raw_dir.resolve()
-    dest_dir = raw_root / source_id
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / filename
-    if raw_root not in dest.resolve().parents:
-        raise UploadRejected("Unsafe source path.")
-    tmp = dest_dir / f".{uuid.uuid4().hex}.tmp"
-    try:
-        shutil.copyfile(staged, tmp)
-        os.replace(tmp, dest)
-    finally:
-        tmp.unlink(missing_ok=True)
-    return dest
 
 
 def resolve_raw_source(raw_dir: Path, relative_path: str | None) -> Path | None:
