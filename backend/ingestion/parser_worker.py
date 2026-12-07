@@ -6,9 +6,7 @@ import os
 from pathlib import Path
 import sys
 
-from backend.utils.processes import (
-    DOCUMENT_LIMITS, KEYFRAME_LIMITS, PDF_LIMITS, WHISPER_LIMITS, apply_worker_limits,
-)
+from backend.utils.processes import apply_worker_limits, parser_limits
 
 
 def main() -> None:
@@ -18,8 +16,7 @@ def main() -> None:
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
     payload = json.loads(sys.stdin.buffer.read(64 * 1024))
     kind = payload["kind"]
-    limits = {"office": DOCUMENT_LIMITS, "whisper": WHISPER_LIMITS, "keyframes": KEYFRAME_LIMITS,
-              "pdf": PDF_LIMITS, "slides": PDF_LIMITS}[kind]
+    limits = parser_limits(kind)
     apply_worker_limits(limits)
     path = Path(payload["path"])
     options = payload.get("options", {})
@@ -27,6 +24,9 @@ def main() -> None:
         if kind == "office":
             from backend.ingestion.office_processor import _convert_office
             result = _convert_office(path)
+        elif kind == "pptx":
+            from backend.ingestion.pptx_processor import _extract_pptx_local
+            result = _extract_pptx_local(path, options)
         elif kind == "whisper":
             from backend.ingestion.media_limits import transcribe_local
             result = transcribe_local(path, options)

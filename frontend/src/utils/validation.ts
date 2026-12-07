@@ -31,6 +31,10 @@ const evidence = z.object({ id: identifier, text, source: identifier,
   slide_number: z.number().int().positive().nullable().optional(), timestamp: z.string().max(50).nullable().optional(),
   source_filename: z.string().max(2048).nullable().optional(), title: z.string().max(2048).nullable().optional(), section_title: z.string().max(2048).nullable().optional(),
   quote: z.string().max(100_000).nullable().optional(), quote_start: z.number().int().nonnegative().nullable().optional(), quote_end: z.number().int().nonnegative().nullable().optional(),
+  additional_quotes: z.array(z.object({
+    quote: z.string().min(1).max(100_000), quote_start: z.number().int().nonnegative(), quote_end: z.number().int().positive(),
+    page: z.number().int().positive().nullable().optional(), page_end: z.number().int().positive().nullable().optional(),
+  })).max(3).optional(),
   retrieval_source: z.enum(['dense', 'graph', 'both']).nullable().optional(), relevancy_score: z.number().finite().nullable().optional(),
 })
 const message = z.object({ id: identifier, role: z.enum(['user', 'assistant']), content: text, timestamp: z.coerce.date(),

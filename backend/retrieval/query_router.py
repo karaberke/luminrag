@@ -188,6 +188,15 @@ def _classify_llm(question: str, cfg: dict) -> RoutingMode:
 # Public API
 # ---------------------------------------------------------------------------
 
+def _is_fast_exercise(question: str) -> bool:
+    """Recognize exercises that explicitly ask for calculation or selections."""
+    text = question.casefold()
+    return (("(a)" in text and "(b)" in text)
+            or (re.search(r"\ba[.)]\s+", text) is not None and re.search(r"\bb[.)]\s+", text) is not None)
+            or (re.search(r"\b(?:calculate|compute|evaluate numerically)\b", text) is not None
+                and any(character.isdigit() for character in text)))
+
+
 def route_query(question: str, config: dict) -> RoutingMode:
     """
     Determine the retrieval mode for a question.
@@ -210,6 +219,9 @@ def route_query(question: str, config: dict) -> RoutingMode:
     if mode is not None:
         logger.debug(f"Heuristic routed '{question[:60]}' → {mode}")
         return mode
+
+    if config.get("query_mode") == "fast" and _is_fast_exercise(question):
+        return "dense"
 
     if cfg.get("use_llm_fallback", True):
         mode = _classify_llm(question, cfg)

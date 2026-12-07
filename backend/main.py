@@ -15,7 +15,8 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from functools import cached_property, partial
 from pathlib import Path
-from typing import Annotated, Any, Callable, Literal
+from tempfile import TemporaryDirectory
+from typing import Annotated, Any, Literal
 
 from backend.utils.environment import hosted_mode
 
@@ -102,13 +103,14 @@ from backend.utils.jobs import (
     REGISTRY_LOCK,
     prune_terminal_jobs,
     register_job,
-    ingestion_workers,
     map_bounded,
 )
 from backend.retrieval.embedder import Embedder
-from backend.retrieval.vector_retriever import VectorIndex
+from backend.retrieval.slide_context import expand_ranked_slides, use_slide_context
+from backend.retrieval.vector_retriever import StoredEmbeddingModelChanged, VectorIndex
 from backend.retrieval.graph_retriever import reserve_node_embeddings, warm_up as warm_graph_retriever
 from backend.graph.evidence import node_evidence_refs
+from backend.graph.ingest_graph import build_ingest_graph as _run_graph_pipeline
 from backend.graph.graph_builder import ApplyResult, GraphBuilder
 from backend.graph.graph_export import export_graph
 from backend.graph.exploration import (
@@ -122,7 +124,6 @@ from backend.graph.illustration_worker import IllustrationScheduler, illustratio
 from backend.graph.schema import (
     STRUCTURAL_RELATIONS,
     Illustration as IllustrationPayload,
-    ProposalBundle,
     make_key,
     normalise_relation_label,
 )
@@ -297,25 +298,11 @@ async def lifespan(app: FastAPI):
         model_name = state.config.get("vector_retriever", {}).get("model", "BAAI/bge-small-en-v1.5")
         state.embedder = Embedder(model_name)
 
-        # SQLite is authoritative after journal recovery. A missing or unusable
-        # derived index can be rebuilt in memory without overwriting its disk files.
-        index_path = Path(
-            state.config.get("vector_db", {}).get("path", "backend/data/processed/faiss.index")
-        )
-        state.vector_index = VectorIndex(state.embedder)
+        index_path = _index_path()
         state.index_loaded = False
-        try:
-            state.vector_index.load(index_path)
-        except (OSError, ValueError, RuntimeError) as exc:
-            logger.warning("Derived vector index unavailable (%s); rebuilding from stored documents in memory", exc)
-            stored = state.store.get_all_chunks()
-            # load() must never leave a partly initialized instance in use.
-            state.vector_index = VectorIndex(state.embedder)
-            if stored:
-                state.vector_index.build(stored)
-                state.index_loaded = True
-        else:
-            state.index_loaded = True
+        state.vector_index, state.index_loaded = await asyncio.to_thread(
+            run_locked, _load_local_index, index_path, state.store, state.embedder,
+        )
         if state.index_loaded:
             logger.info(f"VectorIndex ready from {index_path}")
 
@@ -554,6 +541,14 @@ class QueryRequest(BaseModel):
     query_mode: Literal["fast", "thorough"] = "thorough"
 
 
+class EvidenceExcerpt(BaseModel):
+    quote: str
+    quote_start: int
+    quote_end: int
+    page: int | None = None
+    page_end: int | None = None
+
+
 class EvidenceChunkResponse(BaseModel):
     id: str
     text: str
@@ -568,6 +563,7 @@ class EvidenceChunkResponse(BaseModel):
     quote: str | None = None
     quote_start: int | None = None
     quote_end: int | None = None
+    additional_quotes: list[EvidenceExcerpt] = Field(default_factory=list, max_length=3)
     timestamp: str | None = None
     retrieval_source: str | None = None  # "dense" | "graph" | "both" (hybrid mode only)
     relevancy_score: float | None = None  # cosine similarity vs. query, set by reranker
@@ -771,20 +767,13 @@ class AddEdgeRequest(BaseModel):
 
 def _chunks_to_evidence(result: RetrievalResult, citations: list[CitationSpan] | None = None) -> list[EvidenceChunkResponse]:
     """Convert retrieved Chunks into frontend-compatible EvidenceChunk objects."""
-    evidence = []
-    by_chunk = {}
+    by_chunk: dict[str, list[CitationSpan]] = {}
     for citation in citations or []:
-        by_chunk.setdefault(citation.chunk_id, citation)
-    for chunk in result.chunks:
-        evidence.append(
-            EvidenceChunkResponse(
-                id=chunk.id,
-                source=chunk.source_id,
-                modality=chunk.modality,
-                **evidence_metadata(chunk, by_chunk.get(chunk.id)),
-            )
-        )
-    return evidence
+        by_chunk.setdefault(citation.chunk_id, []).append(citation)
+    return [EvidenceChunkResponse(
+        id=chunk.id, source=chunk.source_id, modality=chunk.modality,
+        **evidence_metadata(chunk, *by_chunk.get(chunk.id, ())),
+    ) for chunk in result.chunks]
 
 
 def _export_graph_response(builder: GraphBuilder | None) -> GraphResponse:
@@ -812,225 +801,6 @@ def _export_graph_response(builder: GraphBuilder | None) -> GraphResponse:
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
-
-_DOC_PREVIEW_CHARS = 3000
-
-
-def _make_doc_preview(chunks: list[Chunk], filenames: list[str]) -> str:
-    """Filename hint + concatenated chunk text, capped for the topic-extractor prompt."""
-    header = "Source files: " + ", ".join(filenames) + "\n\n"
-    parts = [header[:_DOC_PREVIEW_CHARS]]
-    remaining = _DOC_PREVIEW_CHARS - len(parts[0])
-    separator = ""
-    for chunk in chunks:
-        if remaining <= 0:
-            break
-        if not chunk.text or chunk.text.isspace():
-            continue
-        piece = (separator + chunk.text[:remaining])[:remaining]
-        parts.append(piece)
-        remaining -= len(piece)
-        separator = "\n\n"
-    return "".join(parts)
-
-
-def _names_by_type(graph, node_type: str) -> list[str]:
-    return [
-        a.get("name", k) for k, a in graph.nodes(data=True)
-        if a.get("node_type") == node_type
-    ]
-
-
-def _run_graph_pipeline(
-    all_chunks: list,
-    filenames: list[str],
-    graph_path: Path,
-    config: dict,
-    graph_builder: GraphBuilder,
-    embedder: Embedder,
-    *,
-    warm_cache: bool = True,
-    context_chunks: list[Chunk] | None = None,
-    on_progress: Callable[[str], None] | None = None,
-) -> "ApplyResult":
-    """
-    Stages 1.2–1.5 + Stage 2 of the ingest pipeline. All synchronous LLM
-    calls and CPU-bound work. Must be called via asyncio.to_thread — never
-    directly from an async handler.
-    """
-    from backend.graph.topic_extractor import extract_topics
-    from backend.graph.subtopic_extractor import extract_subtopics
-    from backend.graph.content_synthesizer import synthesize_contents
-    from backend.graph.chunk_extractor import extract_batch_concepts, extract_document_concepts
-    from backend.graph._llm import SynonymResolver
-    from backend.graph.semantic_linker import link_graph_changes, snapshot_linkable_texts
-    from backend.utils.chunking import graph_document_batches, graph_passage_batches
-
-    graph = graph_builder.graph
-    previous_linkable_texts = snapshot_linkable_texts(graph)
-
-    started = time.perf_counter()
-    extraction_cfg = config.get("graph_extraction", {})
-    mode = extraction_cfg.get("mode", "combined")
-    if mode == "compact" and config.get("content_synthesizer", {}).get("provider") == "ollama":
-        mode = extraction_cfg.get("local_mode", "combined")
-        if mode not in {"combined", "compact"}:
-            raise ValueError("graph_extraction.local_mode must be combined or compact.")
-        if mode == "combined":
-            # Local Ollama's OpenAI interface cannot raise its context window.
-            # Retain the smaller existing path unless the operator opts in.
-            extraction_cfg = {**extraction_cfg, "mode": mode,
-                              "max_workers": min(4, int(extraction_cfg.get("max_workers", 4))),
-                              "max_batch_passages": min(8, int(extraction_cfg.get("max_batch_passages", 8))),
-                              "max_batch_chars": min(6000, int(extraction_cfg.get("max_batch_chars", 6000)))}
-            config = {**config, "graph_extraction": extraction_cfg}
-    workers = ingestion_workers(extraction_cfg)
-    separate = mode == "separate"
-    compact = mode == "compact"
-    if on_progress:
-        on_progress("Building document concepts…" if compact else "Identifying document topics…")
-    source_groups: dict[str, list[Chunk]] = {}
-    for chunk in all_chunks:
-        source_groups.setdefault(chunk.source_id, []).append(chunk)
-
-    def document_topics(chunks: list[Chunk]):
-        names = [chunks[0].metadata.get("original_filename") or chunks[0].source_id]
-        return extract_topics(
-            _make_doc_preview(chunks, names), [chunk.id for chunk in chunks], config,
-            existing_names=_names_by_type(graph, "topic"), embedder=embedder,
-        )
-
-    if compact:
-        topic_proposals = []
-        topics_by_source = {}
-    elif separate:
-        topic_proposals = extract_topics(
-            _make_doc_preview(all_chunks, filenames), [chunk.id for chunk in all_chunks], config,
-            existing_names=_names_by_type(graph, "topic"), embedder=embedder,
-        )
-        topics_by_source = {}
-    else:
-        topic_batches = map_bounded(document_topics, list(source_groups.values()), max_workers=workers)
-        topics_by_source = {source_id: [proposal.name for proposal in proposals]
-                            for source_id, proposals in zip(source_groups, topic_batches)}
-        topic_proposals = [proposal for proposals in topic_batches for proposal in proposals]
-    topic_names = [tp.name for tp in topic_proposals]
-    if not compact:
-        logger.info("Ingestion stage topics: %.3fs", time.perf_counter() - started)
-
-    started = time.perf_counter()
-    existing_subtopics = _names_by_type(graph, "subtopic")
-    existing_titles = _names_by_type(graph, "content")
-    sub_resolver = SynonymResolver(existing_subtopics, embedder, float(config.get("subtopic_extractor", {}).get("merge_threshold", .82)))
-    content_resolver = SynonymResolver(existing_titles, embedder, float(config.get("content_synthesizer", {}).get("merge_threshold", .88)))
-
-    def completed(stage: str, count: int, total: int, unit: str = "passages") -> None:
-        if on_progress:
-            on_progress(f"{stage} {count}/{total} {unit}…")
-
-    no_content_ids: set[str] = set()
-    if compact:
-        topic_resolver = SynonymResolver(_names_by_type(graph, "topic"), embedder,
-                                        float(config.get("topic_extractor", {}).get("merge_threshold", .85)))
-        passage_batches = graph_document_batches(
-            all_chunks, max_chars=extraction_cfg.get("max_batch_chars", 32000),
-            max_passages=extraction_cfg.get("max_batch_passages", 64),
-        )
-        completed("Building concepts", 0, len(passage_batches), "document sections")
-        batches = map_bounded(
-            lambda chunks: extract_document_concepts(chunks, config, topic_resolver, sub_resolver, content_resolver),
-            passage_batches, max_workers=workers,
-            on_completed=lambda count, total: completed("Building concepts", count, total, "document sections"),
-        )
-        topic_proposals = [proposal for batch in batches for proposal in batch.topics]
-        subtopic_proposals = [proposal for batch in batches for proposal in batch.subtopics]
-        content_proposals = [proposal for batch in batches for proposal in batch.contents]
-        no_content_ids = {cid for batch in batches for cid in batch.no_content_chunk_ids}
-        no_content_ids.difference_update(cid for proposal in content_proposals for cid in proposal.evidence_chunk_ids)
-    elif separate:
-        subtopic_proposals = extract_subtopics(
-            all_chunks, topic_names, config, existing_names=existing_subtopics,
-            embedder=embedder, on_completed=lambda count, total: completed("Mapping subtopics", count, total),
-        )
-        subs_by_chunk: dict[str, list[str]] = {}
-        for proposal in subtopic_proposals:
-            for cid in proposal.source_chunk_ids:
-                subs_by_chunk.setdefault(cid, []).append(proposal.name)
-        batches = map_bounded(
-            lambda chunk: synthesize_contents(
-                chunk, subs_by_chunk.get(chunk.id, []), topic_names, config,
-                existing_titles=existing_titles, embedder=embedder, synonym_resolver=content_resolver,
-            ), all_chunks, max_workers=workers,
-            on_completed=lambda count, total: completed("Building concept cards", count, total),
-        )
-        content_proposals = [proposal for batch in batches for proposal in batch]
-    else:
-        passage_batches = graph_passage_batches(
-            all_chunks, max_chars=extraction_cfg.get("max_batch_chars", 6000),
-            max_passages=extraction_cfg.get("max_batch_passages", 8),
-        )
-        completed("Building concepts", 0, len(passage_batches), "batches")
-        batches = map_bounded(
-            lambda chunks: extract_batch_concepts(
-                chunks, topics_by_source[chunks[0].source_id], config, sub_resolver, content_resolver,
-            ), passage_batches, max_workers=workers,
-            on_completed=lambda count, total: completed("Building concepts", count, total, "batches"),
-        )
-        subtopic_proposals = [proposal for batch in batches for proposal in batch.subtopics]
-        content_proposals = [proposal for batch in batches for proposal in batch.contents]
-        no_content_ids = {cid for batch in batches for cid in batch.no_content_chunk_ids}
-        no_content_ids.difference_update(cid for proposal in subtopic_proposals for cid in proposal.source_chunk_ids)
-        no_content_ids.difference_update(cid for proposal in content_proposals for cid in proposal.evidence_chunk_ids)
-    logger.info("Ingestion stage concepts: %.3fs (%d passages, %d workers)",
-                time.perf_counter() - started, len(all_chunks), workers)
-    logger.info("Topics: %d", len(topic_proposals))
-    logger.info("Subtopics: %d; Contents: %d", len(subtopic_proposals), len(content_proposals))
-
-    started = time.perf_counter()
-    if on_progress:
-        on_progress("Applying concepts and verifying connections…")
-
-    apply_result = graph_builder.apply_proposals(
-        ProposalBundle(
-            topics=topic_proposals,
-            subtopics=subtopic_proposals,
-            contents=content_proposals,
-        )
-    )
-    if no_content_ids:
-        apply_result.warnings.append(f"{len(no_content_ids)} passage(s) had no teachable concepts; they remain searchable as source text.")
-    if hosted_mode():
-        # Reject an oversized candidate before similarity work or paid linking.
-        validate_workspace_data(context_chunks if context_chunks is not None else all_chunks, graph_builder.graph)
-
-    related_proposals = link_graph_changes(
-        graph_builder.graph, previous_linkable_texts, embedder, config,
-        chunks=context_chunks if context_chunks is not None else all_chunks,
-    )
-    logger.info(f"RELATED_TO proposals: {len(related_proposals)}")
-
-    if related_proposals:
-        rr = graph_builder.apply_proposals(ProposalBundle(related=related_proposals))
-        apply_result.related_edges_added += rr.related_edges_added
-        apply_result.related_edges_merged += rr.related_edges_merged
-        apply_result.warnings.extend(rr.warnings)
-
-    pruned = graph_builder.prune_disconnected()
-    if pruned:
-        logger.info(f"Pruned {pruned} disconnected node(s) after ingestion")
-    ratio_removed = graph_builder.prune_to_ratio()
-    if any(ratio_removed.values()):
-        graph_builder.prune_disconnected()
-
-    graph_builder.save()
-    export_graph(graph_builder.graph, graph_path)
-    if warm_cache:
-        warm_graph_retriever(graph_builder.graph, embedder)
-        logger.info("Graph retriever re-warmed.")
-    logger.info("Ingestion stage graph connections and export: %.3fs", time.perf_counter() - started)
-
-    return apply_result
-
 
 def _index_path() -> Path:
     return Path(
@@ -1093,6 +863,40 @@ def _workspace_publisher(manager: RecoveryManager | None = None) -> WorkspacePub
         state, partial(_publish_storage, manager or _recovery_manager()),
         bump_revision, _mark_storage_unavailable,
     )
+
+
+def _load_local_index(index_path: Path, store: DocumentStore, embedder: Embedder) -> tuple[VectorIndex, bool]:
+    """Rebuild from SQLite, persisting only a verified embedding-model switch."""
+    index = VectorIndex(embedder)
+    migration_ids = None
+    try:
+        index.load(index_path)
+    except StoredEmbeddingModelChanged as exc:
+        migration_ids = set(exc.chunk_ids)
+    except (OSError, ValueError, RuntimeError) as exc:
+        logger.warning("Derived vector index unavailable (%s); rebuilding in memory", exc)
+    else:
+        return index, True
+
+    stored = store.get_all_chunks()
+    index = VectorIndex(embedder)
+    if not stored:
+        return index, False
+    with background_model_resources():
+        index.build(stored)
+    if migration_ids is not None and migration_ids == {chunk.id for chunk in stored}:
+        staging = _workspace_dir("staging")
+        staging.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=staging, prefix="reindex-") as directory:
+            candidate = Path(directory) / "embeddings.npy"
+            index.save(candidate)
+            _publish_storage(
+                _recovery_manager(),
+                [(candidate, index_path), (candidate.with_suffix(".json"), index_path.with_suffix(".json"))],
+                lambda transaction_id: store.replace_sources([], transaction_id=transaction_id),
+            )
+        logger.info("Migrated %d stored vectors to %s", len(stored), index.model_name)
+    return index, True
 
 
 def _parse_staged_file(staged: StagedFile, config: dict | None = None) -> list[Chunk]:
@@ -1280,6 +1084,8 @@ class IngestAttempt:
             validate_workspace_data(replacement.passages, builder.graph)
 
         try:
+            from backend.retrieval.graph_retriever import seed_presentation_embeddings
+            seed_presentation_embeddings(builder.graph, snapshot.embedder, new_index)
             warm_graph_retriever(builder.graph, snapshot.embedder)
         except Exception as exc:
             apply_result.warnings.append(f"Graph cache warmup failed: {exc}")
@@ -1782,6 +1588,26 @@ def explore_graph(request: ExploreRequest) -> ExplorePage:
         raise HTTPException(404, "Graph node not found.") from exc
 
 
+@app.get("/api/source/presentation-preview/{node_key}")
+@locked
+def get_presentation_preview(node_key: str):
+    """Resolve a local slide image through its current graph node and evidence."""
+    from backend.utils.assets import slide_previews
+    _require_available_storage()
+    node = state.graph_builder.get_node(node_key) if (
+        node_key.startswith("content:pptx:") and state.graph_loaded and state.graph_builder and state.store
+    ) else None
+    portable = node.get("illustration_path") if node else None
+    if isinstance(portable, str) and portable.startswith("assets/slides/"):
+        root = _workspace_dir("processed").resolve()
+        for passage in state.store.get_chunks_by_ids(node.get("source_ids", [])):
+            for path in slide_previews(passage, root, 1):
+                if "assets/" + path.relative_to(root).as_posix() == portable:
+                    return Response(path.read_bytes(), media_type="image/jpeg",
+                                    headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+    raise HTTPException(404, "Slide preview not found.")
+
+
 @app.get("/api/source/{source_id}")
 @locked
 def get_source_file(source_id: str):
@@ -1858,6 +1684,11 @@ class _QuerySnapshot:
         return multi_document_source_limit(self.question) or None
 
     @locked
+    def expand_slides(self, result: RetrievalResult) -> RetrievalResult:
+        _require_current_revision(self.revision)
+        return expand_ranked_slides(result, self.store, self.question, self.config)
+
+    @locked
     def retrieve(self, question: str, mode: str) -> RetrievalResult:
         from backend.self_rag.multi_hop_reasoner import retrieve_for_mode
 
@@ -1904,8 +1735,11 @@ def _prepare_query(request: QueryRequest) -> _QuerySnapshot | QueryResponse:
             return _no_documents_response()
         routing_mode = "graph"
 
+    config = {**state.config, "query_mode": request.query_mode}
+    if request.max_sources is not None or request.min_relevancy is not None:
+        config["vector_retriever"] = {**config.get("vector_retriever", {}), "presentation_slide_context": False}
     return _QuerySnapshot(
-        q, {**state.config, "query_mode": request.query_mode}, current_revision(), routing_mode, state.vector_index,
+        q, config, current_revision(), routing_mode, state.vector_index,
         state.graph_builder, state.store, state.embedder,
     )
 
@@ -1916,6 +1750,22 @@ def query(request: QueryRequest) -> QueryResponse:
     snapshot = run_locked(_prepare_query, request)
     if isinstance(snapshot, QueryResponse):
         return snapshot
+
+    if (request.query_mode == "fast" and request.routing_mode is None
+            and request.max_sources is None and request.min_relevancy is None):
+        from backend.generation.calculator import standalone_arithmetic
+
+        value = standalone_arithmetic(snapshot.question)
+        if value is not None:
+            run_locked(_require_current_revision, snapshot.revision)
+            return QueryResponse(
+                content=value, routing_mode="none", evidence=[], hops=[],
+                reflection=ReflectionVerdictResponse(
+                    needs_retrieval=False, is_relevant=True, is_supported=False, is_useful=True,
+                    reasoning="Computed exactly from the arithmetic expression in the question.",
+                    verification_status="skipped",
+                ),
+            )
 
     retrieval_result = reason_with_retrieval(
         question=snapshot.question,
@@ -1937,6 +1787,9 @@ def query(request: QueryRequest) -> QueryResponse:
             max_sources=request.max_sources,
         )
         retrieval_result = retrieval_result.model_copy(update={"chunks": reranked_chunks})
+        if (retrieval_result.routing_mode == "dense" and use_slide_context(snapshot.question, snapshot.config)
+                and reranked_chunks and all(chunk.is_presentation_slide for chunk in reranked_chunks)):
+            retrieval_result = snapshot.expand_slides(retrieval_result)
 
     gen = generate(
         question=snapshot.question,

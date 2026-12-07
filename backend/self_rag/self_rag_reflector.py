@@ -232,6 +232,8 @@ def reflect_answer(
         "an action does not establish that the sensor controls it. Do not accept a false premise in the question. "
         "Missing evidence does not prove a premise false. Manual operation of one action does not establish "
         "the mechanism of another action or rule out automation. "
+        "For exercises, treat explicit givens and formulas in the question as premises. Correct deductions "
+        "from those premises or from a passage are supported even when the numerical result is new. "
         "Source numbers refer only to these visible passages."
     )
     prompt = _ANSWER_PROMPT.format(

@@ -1,7 +1,7 @@
-import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react'
 import type { EvidenceChunk } from '../../types'
 import { originalForEvidence, cachedSourceUrl, type RawFileRecord } from '../../storage/db'
-import { evidenceWithContext, sourceDisplayName, sourceLocation, sourceUrl, validatedEvidenceQuote } from '../../utils/source'
+import { evidenceQuoteChoices, evidenceWithContext, presentationFigures, sourceDisplayName, sourceLocation, sourceUrl, validatedEvidenceQuote } from '../../utils/source'
 import { errorMessage } from '../../utils/api'
 import RichText from '../LazyRichText'
 import '../reader.css'
@@ -10,7 +10,15 @@ const PdfSourceView = lazy(() => import('./PdfSourceView'))
 const WordSourceView = lazy(() => import('./WordSourceView'))
 
 export default function SourceViewer({ chunk: originalChunk, onClose }: { chunk: EvidenceChunk; onClose: () => void }) {
-  const chunk = evidenceWithContext(originalChunk)
+  const choices = useMemo(() => evidenceQuoteChoices(evidenceWithContext(originalChunk)), [originalChunk])
+  const [excerpt, setExcerpt] = useState(0)
+  const chunk = choices[excerpt] ?? choices[0]
+  const [, refreshFigures] = useReducer((version: number) => version + 1, 0)
+  useEffect(() => {
+    if (chunk.modality !== 'office' || !chunk.slide_number) return
+    window.addEventListener('lumin-assets-updated', refreshFigures)
+    return () => window.removeEventListener('lumin-assets-updated', refreshFigures)
+  }, [chunk.modality, chunk.slide_number])
   const titleId = useId()
   const dialog = useRef<HTMLDialogElement>(null)
   const back = useRef<HTMLButtonElement>(null)
@@ -53,6 +61,11 @@ export default function SourceViewer({ chunk: originalChunk, onClose }: { chunk:
   }, [chunk.source, chunk.source_filename, sourceKey, isNote])
 
   function renderOriginal() {
+    const figures = presentationFigures(chunk)
+    if (figures.length) return <div className="reader-slide-figures">
+      {figures.map((url, index) => <img key={url} src={url} loading="lazy" decoding="async"
+        alt={`Figure from slide ${chunk.slide_number} of ${filename}${figures.length > 1 ? ` (${index + 1} of ${figures.length})` : ''}`} />)}
+    </div>
     if (original === undefined) return <p role="status" className="reader-source-status">Opening the original saved on this device…</p>
     if (original === null) return <p role="status" className="reader-source-status">The original file is not saved on this device. Import a backup or upload the file to open it here.</p>
 
@@ -104,6 +117,10 @@ export default function SourceViewer({ chunk: originalChunk, onClose }: { chunk:
         <div className="reader-source-body">
           <section aria-label={passageTitle} className="reader-source-quote">
             <h3>{passageTitle}</h3>
+            {choices.length > 1 && <select aria-label="Supporting quote" value={excerpt}
+              onChange={event => setExcerpt(Number(event.target.value))}>
+              {choices.map((_, index) => <option key={index} value={index}>Quote {index + 1} of {choices.length}</option>)}
+            </select>}
             {quote ? <>
               <blockquote>{quote}</blockquote>
               {quote.trim() !== chunk.text.trim() && (

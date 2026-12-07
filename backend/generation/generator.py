@@ -15,13 +15,20 @@ import logging
 
 from pydantic import BaseModel, Field
 
+from backend.generation.citation_audit import audit_answer
+from backend.generation.grouped_observations import input_note
+from backend.generation.visual_context import include_figure_reading
 from backend.llm import structured
 from backend.schemas import ProposedQuote as _AnswerCitation
 from backend.schemas import GenerationResult, ReflectionVerdict, RetrievalResult
 from backend.self_rag.self_rag_reflector import reflect_answer
 from backend.utils.context import generation_context_chars, prepare_context
 from backend.generation.prompts import (
+    CITATION_INSTRUCTIONS,
+    COMPACT_ANSWER_INSTRUCTIONS as _COMPACT_ANSWER_INSTRUCTIONS,
+    EVIDENCE_INSTRUCTIONS,
     DENSE_RAG_PROMPT,
+    FAST_ANSWER_INSTRUCTIONS as _FAST_ANSWER_INSTRUCTIONS,
     GRAPH_RAG_PROMPT,
     HYBRID_RAG_PROMPT,
     NO_EVIDENCE_ANSWER,
@@ -34,28 +41,9 @@ logger = logging.getLogger(__name__)
 
 
 class _AnswerOutput(BaseModel):
-    citations: list[_AnswerCitation] = Field(max_length=32)
+    citations: list[_AnswerCitation] = Field(max_length=32, description="Exact passage excerpts supporting the answer.")
     answer: str = Field(min_length=1, description="The complete Markdown answer, preserving numbered citations [N].")
 
-
-_CITATION_INSTRUCTIONS = """\
-Return the answer and its source quotes together in the required JSON object.
-Select supporting quotes first, then write only the answer those quotes support.
-The answer field contains the complete Markdown answer with [N] source references.
-For each source referenced in the answer, include one citations entry with its
-source_number N and a short exact supporting sentence copied from passage [N].
-Copy spelling, punctuation and words exactly; never paraphrase or combine separate
-sentences into a quote. Cite only numbered passages shown in retrieved_context.
-If no passage supports a claim, say so. With no retrieved passages, citations is [].
-"""
-
-_FAST_ANSWER_INSTRUCTIONS = """\
-Keep the answer concise: aim for around 150-200 words, shorter for simple questions.
-Still answer the question completely and use math where needed. Include every
-source reference needed to support the answer, with only the short exact quotes
-needed for those sources. The length is a guideline, never a reason to omit
-necessary evidence, sources or claims.
-"""
 
 # Room for a complete structured answer with quotes; explicit settings win.
 DEFAULT_GENERATION_MAX_TOKENS = 4096
@@ -180,7 +168,8 @@ def generate(
     max_chars = generation_context_chars(question, config)
 
     context = prepare_context(retrieval_result, max_chars, question=question)
-    if context.requires_sources and not any(chunk.text.strip() for chunk in context.chunks):
+    context = include_figure_reading(question, context, config)
+    if context.requires_sources and context.figure_source_number is None and not any(chunk.text.strip() for chunk in context.chunks):
         # Retrieval and its source filters must not silently become a general-
         # knowledge answer. With no usable evidence, neither generation nor
         # answer reflection can supply grounded facts, so spend no provider call.
@@ -195,19 +184,26 @@ def generate(
             evidence_chunk_ids=[], citations=[],
         )
     prompt = _build_prompt(question, retrieval_result, max_chars, context.text)
+    if cfg.get("citation_audit") is True and cfg.get("exercise_calculator") is True and cfg.get("bind_exercise_operands") is True:
+        if note := input_note(question):
+            prompt += "\n<question_frequencies>\n" + note + "\n</question_frequencies>"
     cited_ids: list[str] = []
     citations = []
 
-    system = SYSTEM_PROMPT + "\n\n" + _CITATION_INSTRUCTIONS
+    use_evidence_draft = cfg.get("citation_audit") is True or (
+        config.get("query_mode") == "fast" and retrieval_result.routing_mode == "dense"
+        and config.get("vector_retriever", {}).get("presentation_slide_context") is True
+    )
+    system = SYSTEM_PROMPT + "\n\n" + (EVIDENCE_INSTRUCTIONS if use_evidence_draft else CITATION_INSTRUCTIONS)
     if config.get("query_mode") == "fast":
-        system += "\n" + _FAST_ANSWER_INSTRUCTIONS
+        system += "\n" + (_COMPACT_ANSWER_INSTRUCTIONS if use_evidence_draft else _FAST_ANSWER_INSTRUCTIONS)
 
     failed = False
     try:
         output = _call_llm(prompt, system, cfg)
         answer = output.answer
         cited_ids = context.cited_chunk_ids(answer)
-        citations = context.verified_quotes(output.citations, cited_ids)
+        citations = context.verified_quotes(output.citations, cited_ids, answer=answer)
     except Exception as exc:
         failed = True
         logger.error(f"LLM generation failed: {exc}")
@@ -216,14 +212,31 @@ def generate(
             "Please try again later."
         )
 
+    revision = None
+    if not failed and context.requires_sources and cfg.get("citation_audit") is True:
+        try:
+            revision = audit_answer(question, answer, context, cfg)
+        except Exception:
+            logger.warning("Citation audit could not be completed; retaining the draft.")
+        if revision is not None:
+            answer, citations = revision
+            cited_ids = context.cited_chunk_ids(answer)
+
+    if not failed and context.figure_labels:
+        answer, citations = context.bind_figure_labels(answer, citations)
+        cited_ids = context.cited_chunk_ids(answer)
+
     if failed:
         # Reflecting on a provider-error placeholder wastes another paid call.
         reflection = ReflectionVerdict(needs_retrieval=bool(retrieval_result.chunks), is_relevant=True,
                                        is_supported=False, is_useful=False, reasoning="Answer generation was unavailable.",
                                        verification_status="unavailable")
     elif config.get("query_mode") == "fast":
+        reason = "Fast mode skips the independent answer verification step."
+        if revision is not None:
+            reason = "The evidence review revised this answer. " + reason
         reflection = ReflectionVerdict(needs_retrieval=bool(retrieval_result.chunks), is_relevant=False,
-                                       is_supported=False, is_useful=False, reasoning="Fast mode: answer verification was not run.",
+                                       is_supported=False, is_useful=False, reasoning=reason,
                                        verification_status="skipped")
     else:
         reflection = reflect_answer(question, context, answer, config)

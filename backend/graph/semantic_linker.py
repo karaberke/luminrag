@@ -27,7 +27,7 @@ from backend.graph.schema import RelatedToProposal
 from backend.schemas import Chunk
 from backend.utils.associations import MAX_CHUNK_IDENTIFIER_LENGTH
 from backend.utils.jobs import ingestion_workers, map_bounded
-from backend.utils.text import node_text
+from backend.utils.text import is_outline_node, node_text
 
 if TYPE_CHECKING:
     from backend.retrieval.embedder import Embedder
@@ -340,7 +340,7 @@ def build_linkables_from_graph(
     linkables: list[LinkableNode] = []
     for key, attrs in graph.nodes(data=True):
         ntype = attrs.get("node_type", "content")
-        if ntype not in allowed:
+        if ntype not in allowed or is_outline_node(key):
             continue
         name = attrs.get("name", key)
         text = node_text(attrs, key)

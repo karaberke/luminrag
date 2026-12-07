@@ -25,6 +25,19 @@ class Chunk(BaseModel):
     modality: Modality
     metadata: dict = Field(default_factory=dict)
 
+    @property
+    def is_presentation_slide(self) -> bool:
+        filename = self.metadata.get("original_filename")
+        number = self.metadata.get("slide_number")
+        return (self.modality == "office" and isinstance(filename, str) and filename.lower().endswith(".pptx")
+                and type(number) is int and number > 0)
+
+    @property
+    def hidden_picture(self) -> bool:
+        """PowerPoint's non-visual property marks this placement hidden on the original slide."""
+        return (self.modality == "office" and self.metadata.get("content_kind") == "picture"
+                and self.metadata.get("hidden_picture") is True)
+
     # Video-specific metadata keys (stored in metadata dict):
     #   start_time: float       — segment start in seconds
     #   end_time: float         — segment end in seconds
@@ -74,7 +87,7 @@ class ProposedQuote(BaseModel):
     """A model-supplied quote awaiting a match against a visible passage."""
 
     source_number: int = Field(ge=1, description="The passage number [N] used in answer.")
-    quote: str = Field(max_length=4000, description="Exact supporting sentence copied verbatim from that passage.")
+    quote: str = Field(max_length=4000, description="A contiguous excerpt copied verbatim from that passage.")
 
 
 class CitationSpan(BaseModel):

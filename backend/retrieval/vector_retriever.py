@@ -19,23 +19,35 @@ Public retrieval function:
 
 from __future__ import annotations
 
+from collections import Counter
 import json
 import logging
 from pathlib import Path
+import re
 
 import numpy as np
 
 from backend.db.document_store import DocumentStore
 from backend.credentials import is_hosted
 from backend.native import top_k_rows
-from backend.retrieval.embedder import Embedder, query_embedding
+from backend.retrieval.embedder import PINNED_EMBEDDING_MODELS, Embedder, query_embedding
+from backend.retrieval.slide_context import use_slide_context
 from backend.schemas import Chunk, RetrievalResult
+from backend.utils.query_intent import is_figure_question, multi_document_source_limit
 
 logger = logging.getLogger(__name__)
 
 
 class IndexModelMismatchError(ValueError):
     """Stored vectors need rebuilding with the currently configured model."""
+
+
+class StoredEmbeddingModelChanged(IndexModelMismatchError):
+    """A validated index was built with a different supported embedding model."""
+
+    def __init__(self, model: str, chunk_ids: list[str]) -> None:
+        super().__init__(f"Vector index has a different embedding model ({model}).")
+        self.chunk_ids = chunk_ids
 
 
 class VectorIndex:
@@ -46,6 +58,25 @@ class VectorIndex:
         self._index: np.ndarray | None = None
         self._chunk_ids: list[str] = []
         self._model_name: str | None = None
+        self._presentation_rows: dict[str, int] = {}
+
+    def _record_presentation_rows(self, chunks: list[Chunk], start: int) -> None:
+        # Exact string references to freshly encoded passages, local to this
+        # index. Old on-disk indices can always fall back to ordinary embedding.
+        for row, chunk in enumerate(chunks, start):
+            if chunk.is_presentation_slide and not chunk.hidden_picture:
+                self._presentation_rows[chunk.text] = row
+
+    def copy_presentation_vector(self, text: str, embedder: Embedder) -> np.ndarray | None:
+        if (embedder is not self._embedder or self._model_name != getattr(embedder, "model_name", None)
+                or self._index is None):
+            return None
+        row = self._presentation_rows.get(text)
+        if row is None:
+            return None
+        vector = self._index[row].copy()
+        vector.flags.writeable = False
+        return vector
 
     @property
     def embeddings(self) -> np.ndarray:
@@ -107,6 +138,8 @@ class VectorIndex:
         self._index = np.ascontiguousarray(embeddings, dtype=np.float32)
         self._chunk_ids = chunk_ids
         self._model_name = model_name
+        self._presentation_rows = {}
+        self._record_presentation_rows(chunks, 0)
         logger.info("NumPy index built: %d vectors, dim=%d", len(chunks), dim)
 
     def add(self, chunks: list[Chunk]) -> None:
@@ -120,6 +153,7 @@ class VectorIndex:
         if vectors.shape != (len(chunks), self._embedder.dimension) or not np.isfinite(vectors).all():
             raise ValueError("Invalid embedding matrix.")
         self._index = np.ascontiguousarray(vectors if self._index is None else np.concatenate([self._index, vectors]), dtype=np.float32)
+        self._record_presentation_rows(chunks, len(self._chunk_ids))
         self._chunk_ids = self._chunk_ids + ids
         self._model_name = getattr(self._embedder, "model_name", None)
 
@@ -164,18 +198,24 @@ class VectorIndex:
             raise IndexModelMismatchError("Vector index dimensions are incompatible with the configured embedding model.")
         metadata = json.loads(index_path.with_suffix(".json").read_text(encoding="utf-8"))
         legacy = isinstance(metadata, list)
-        if not legacy and (not isinstance(metadata, dict) or metadata.get("version") != 1):
-            raise ValueError("Unsupported vector index sidecar format.")
+        if not legacy:
+            version = metadata.get("version") if isinstance(metadata, dict) else None
+            if type(version) is not int or version != 1:
+                raise ValueError("Unsupported vector index sidecar format.")
         chunk_ids = metadata if legacy else metadata.get("chunk_ids")
         if (not isinstance(chunk_ids, list) or not all(isinstance(cid, str) and cid for cid in chunk_ids)
                 or len(set(chunk_ids)) != len(chunk_ids) or len(chunk_ids) != len(candidate)):
             raise ValueError("Vector index and chunk-ID sidecar do not match.")
         model_name = getattr(self._embedder, "model_name", None)
-        if chunk_ids and (legacy or not model_name or metadata.get("model") != model_name):
+        previous_model = None if legacy else metadata.get("model")
+        if chunk_ids and (not model_name or previous_model != model_name):
+            if previous_model in PINNED_EMBEDDING_MODELS and model_name in PINNED_EMBEDDING_MODELS:
+                raise StoredEmbeddingModelChanged(previous_model, chunk_ids)
             raise IndexModelMismatchError("Vector index sidecar has an unknown or different embedding model; rebuild from stored documents.")
         self._index = np.ascontiguousarray(candidate)
         self._chunk_ids = chunk_ids
         self._model_name = model_name
+        self._presentation_rows = {}
 
     def search(self, query: str, top_k: int = 5, *, query_vector: np.ndarray | None = None) -> list[tuple[str, float]]:
         if self._index is None:
@@ -192,6 +232,21 @@ class VectorIndex:
         positions = top_k_rows(scores, k)
         return [(self._chunk_ids[i], float(scores[i])) for i in positions]
 
+    def presentation_keyword_ids(self, store: DocumentStore, expression: str) -> list[str]:
+        # build(), add(), and load() replace this list when index membership changes.
+        return store.presentation_keyword_ids(self._chunk_ids, expression, _KEYWORD_CANDIDATES)
+
+    def add_complementary_slides(self, query: str, store: DocumentStore, chunks: list[Chunk]) -> list[Chunk]:
+        # Reserve two of the existing twelve cross-encoder candidates. Translation, OCR and
+        # notes remain the original indexed passages, with their original citation identifiers.
+        keep = chunks[:-2]
+        excluded = {(c.source_id, c.metadata["slide_number"]) for c in keep}
+        ids = store.complementary_slide_ids(self._chunk_ids, query, excluded, 2)
+        if not ids:
+            return chunks
+        selected = [chunk for chunk in store.get_chunks_by_ids(ids) if not chunk.hidden_picture]
+        return list({c.id: c for c in [*keep, *selected, *chunks[-2:]]}.values())[:len(chunks)]
+
     def __len__(self) -> int:
         return len(self._chunk_ids)
 
@@ -200,6 +255,52 @@ class VectorIndex:
 # Public retrieval function
 # ---------------------------------------------------------------------------
 
+_SLIDE = re.compile(r"\bslide\s*#?\s*(\d{1,5})\b", re.I)
+_LECTURE = re.compile(r"\blecture\s*(\d{1,5})\b", re.I)
+
+
+_TABLE = re.compile(r"\b(?:tables?|rows?|columns?|cells?)\b", re.I)
+_KEYWORD_CANDIDATES = 12
+_STOP_WORDS = frozenset(
+    "and are as at be by can do does each for from given how if in into is it its of on or "
+    "should than that the their then these this to use what when where which why with would".split()
+)
+
+
+def _presentation_terms(question: str, *, include_figures: bool = False) -> str:
+    if _SLIDE.search(question) or _TABLE.search(question) or multi_document_source_limit(question) or (not include_figures and is_figure_question(question)):
+        return ""
+    words = dict.fromkeys(w for w in re.findall(r"[^\W_]+", question.casefold()) if len(w) > 1 and w not in _STOP_WORDS)
+    # Bound Boolean-query complexity independently of the HTTP question length.
+    return " OR ".join(f'"{word}"' for word in list(words)[:128])
+
+
+def _fuse_rankings(dense: list[str], keywords: list[str], limit: int) -> list[str]:
+    scores: Counter[str] = Counter()
+    for ranking in (dense, keywords):
+        for rank, chunk_id in enumerate(ranking, 1):
+            scores[chunk_id] += 1 / (60 + rank)
+    # Counter preserves first appearance, giving tied results a stable dense-first order.
+    return [cid for cid, _ in scores.most_common(limit)]
+
+
+def _located_slide(query: str, store: DocumentStore, top_k: int) -> list[Chunk] | None:
+    match = _SLIDE.search(query)
+    if not match or _SLIDE.search(query, match.end()) or re.match(r"\s*(?:[-–,]|and|to)\s*\d", query[match.end():], re.I):
+        return None
+    normalized = query.casefold().replace("_", " ")
+    lectures = _LECTURE.findall(normalized)
+    if len(lectures) > 1 or not lectures and ".pptx" not in normalized:
+        return None
+    names = {sid: name.casefold().replace("_", " ") for sid, name in store.presentation_filenames().items()}
+    sources = [sid for sid, name in names.items() if re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", normalized)]
+    if not sources and lectures and ".pptx" not in normalized:
+        sources = [sid for sid, name in names.items() if lectures == _LECTURE.findall(name)]
+    if len(sources) != 1:
+        return []
+    return store.chunks_on_slide(sources[0], int(match[1]), top_k)
+
+
 def retrieve_dense(
     query: str,
     index: VectorIndex,
@@ -207,6 +308,7 @@ def retrieve_dense(
     config: dict,
     *,
     query_vector: np.ndarray | None = None,
+    presentation_keywords: bool = True,
 ) -> RetrievalResult:
     """
     Run a dense vector search and return a RetrievalResult.
@@ -220,15 +322,33 @@ def retrieve_dense(
     Returns:
         RetrievalResult with routing_mode="dense" and empty subgraph.
     """
-    top_k = config.get("vector_retriever", {}).get("top_k", 5)
-    hits = index.search(query, top_k) if query_vector is None else index.search(query, top_k, query_vector=query_vector)
+    settings = config.get("vector_retriever", {})
+    top_k = settings.get("top_k", 5)
+    chunks = _located_slide(query, store, top_k)
+    if chunks is None:
+        figure_keywords = settings.get("presentation_figure_keyword_search") is True and is_figure_question(query)
+        slide_search = presentation_keywords and use_slide_context(query, config)
+        facets = slide_search and settings.get("presentation_query_facets") is True
+        use_keywords = presentation_keywords and top_k == 5 and (facets or figure_keywords or settings.get("presentation_keyword_search") is True)
+        terms = _presentation_terms(query, include_figures=figure_keywords) if use_keywords else ""
+        keywords = index.presentation_keyword_ids(store, terms) if terms else []
+        limit = _KEYWORD_CANDIDATES if keywords or slide_search else top_k
+        hits = index.search(query, limit) if query_vector is None else index.search(query, limit, query_vector=query_vector)
+        ids = [cid for cid, _ in hits]
+        if keywords:
+            ids = _fuse_rankings(ids, keywords, limit if slide_search else top_k)
+        chunks = store.get_chunks_by_ids(ids)
+        if len(chunks) != len(ids):
+            logger.warning("Skipping %d indexed chunks missing from the document store", len(ids) - len(chunks))
 
-    chunks = store.get_chunks_by_ids(chunk_id for chunk_id, _score in hits)
-    if len(chunks) != len(hits):
-        logger.warning("Skipping %d indexed chunks missing from the document store", len(hits) - len(chunks))
+        chunks = [chunk for chunk in chunks if not chunk.hidden_picture]
+        if slide_search and not all(chunk.is_presentation_slide for chunk in chunks):
+            chunks = chunks[:top_k]
+        elif facets and len(chunks) == _KEYWORD_CANDIDATES:
+            chunks = index.add_complementary_slides(query, store, chunks)
 
-    chunks = [chunk.model_copy(update={"metadata": {**chunk.metadata, "retrieval_source": "dense"}})
-              for chunk in chunks]
+    chunks = [chunk.model_copy(update={"metadata": {**chunk.metadata, "retrieval_source": "dense", "dense_rank": rank}})
+              for rank, chunk in enumerate(chunks, 1)]
 
     logger.debug(f"Dense retrieval: {len(chunks)} chunks for query '{query[:60]}'")
     return RetrievalResult(chunks=chunks, subgraph=[], routing_mode="dense")

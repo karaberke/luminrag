@@ -29,6 +29,31 @@ _ILLUSTRATION_URL = re.compile(r"/static/illustrations/([0-9a-f]{32}\.(?:png|jpe
 _SINGLE_ASSET_FIELDS = ("slide_image_path", "keyframe_path", "source_file")
 
 
+def slide_previews(chunk: Chunk, processed_root: Path, limit: int) -> list[Path]:
+    """Resolve only published PowerPoint JPEGs from the active workspace."""
+    if chunk.hidden_picture:
+        return []
+    values = chunk.metadata.get("image_paths")
+    if not isinstance(values, list):
+        return []
+    paths = []
+    for value in values:
+        if not isinstance(value, str) or not _DERIVED_NAMES["slides"].fullmatch(Path(value).name):
+            continue
+        path = _checked_path(Path(value), processed_root / "slides")
+        if path is None or path in paths:
+            continue
+        try:
+            if path.stat().st_size > 2 * 1024 * 1024:
+                continue
+        except OSError:
+            continue
+        paths.append(path)
+        if len(paths) == limit:
+            break
+    return paths
+
+
 def attach_source_illustrations(graph: nx.Graph, chunks: list[Chunk], processed_root: Path) -> bool:
     """Attach workspace-owned extracted images without a background worker."""
     by_id = {chunk.id: chunk for chunk in chunks}
@@ -42,7 +67,7 @@ def attach_source_illustrations(graph: nx.Graph, chunks: list[Chunk], processed_
         candidates = []
         for chunk_id in attrs.get("source_ids", []):
             chunk = by_id.get(chunk_id)
-            if chunk is not None:
+            if chunk is not None and not chunk.hidden_picture:
                 metadata = chunk.metadata
                 candidates.extend([metadata.get("slide_image_path"), metadata.get("keyframe_path"), *metadata.get("image_paths", [])])
         for value in candidates:

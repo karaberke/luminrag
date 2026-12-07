@@ -67,3 +67,45 @@ def multi_document_source_limit(question: str | None) -> int:
                 return 3
             return MAX_DOCUMENT_SOURCES
     return 0
+
+
+_FIGURE = re.compile(
+    r"\b(?:diagrams?|figures?(?!\s+out\b)|charts?|plots?|pictures?|screenshots?|photos?|photographs?|"
+    r"montages?|visibly|dashed lines?|bar heights?|"
+    r"horizontal axis|vertical axis|x-axis|y-axis|legend)\b|\b(?:this|that|the) image\b|"
+    r"\b(?:shown|pictured|depicted) (?:on|in) (?:the )?slide\b",
+    re.IGNORECASE,
+)
+
+
+_VISUAL_REFERENCE = re.compile(r"\b(?:slides?|samples?|renderings?|foreground|background|(?:left|right)-hand)\b", re.I)
+_APPEARANCE = re.compile(r"\b(?:which|what)\b[^?.!]{0,100}\b(?:colou?rs?|lettering|patterns?|looks? like)\b"
+                         r"|\bwhich (?:material|surface|texture) (?:looks?|appears?|forms?|has)\b", re.I)
+
+
+_PANEL = re.compile(r"\bpanels?\b", re.I)
+_PANEL_MEASUREMENT = re.compile(
+    r"\b(?:mass(?:es)?|weights?|weigh(?:s|ed|ing)?|lengths?|widths?|thickness(?:es)?|areas?|"
+    r"grams?|kilograms?|millimeters?|centimeters?|metres?|meters?|kg|mm|cm)\b", re.I
+)
+_CALCULATION = re.compile(
+    r"\b(?:calculate|compute|sum|total|mean|average|product|ratio|difference|normaliz\w*|normalis\w*)\b", re.I
+)
+_QUANTITY = re.compile(r"(?<!\w)[+−-]?(?:\d+(?:[.,]\d+)?|[.]\d+)")
+_PANEL_VISUAL = re.compile(
+    r"\b(?:shown|printed|displayed|depicted|visible|illustrated|legend|"
+    r"read|inspect|describe|identify|colou?rs?|patterns?|textures?|left[- ]hand|right[- ]hand)\b"
+    r"|\blabell?ed\s+(?:on|in)\b|\b(?:left|right|upper|lower|top|bottom)\s+panels?\b"
+    r"|\bwhich\s+(?:one|panels?|of\s+(?:the|these)\s+panels?)\b", re.I
+)
+
+
+def is_figure_question(question: str) -> bool:
+    if _FIGURE.search(question) or (_VISUAL_REFERENCE.search(question) and _APPEARANCE.search(question)):
+        return True
+    if not _PANEL.search(question):
+        return False
+    # A physical panel with given measurements also occurs in self-contained arithmetic problems.
+    given_measurements = (_CALCULATION.search(question) and _PANEL_MEASUREMENT.search(question)
+                          and len(_QUANTITY.findall(question)) >= 2)
+    return not given_measurements or bool(_PANEL_VISUAL.search(question))

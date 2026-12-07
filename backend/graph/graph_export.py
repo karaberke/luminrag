@@ -69,6 +69,7 @@ _NODE_FIELDS = (
     "illustration_path",
     "content_type",
     "raw_excerpt",
+    "outline_signature",
     "key_terms",
     "parent_topic_keys",
     "parent_subtopic_keys",

@@ -9,6 +9,8 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from backend.db.presentation_keywords import PresentationKeywords
+from backend.db.slide_keywords import VISIBLE_PASSAGE
 from backend.schemas import Chunk
 
 
@@ -81,6 +83,7 @@ class DocumentStore:
         self._path = Path(db_path)
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._presentation_keywords: PresentationKeywords | None = None
         self._conn = sqlite3.connect(str(self._path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL;")  # safe concurrent reads
@@ -100,8 +103,9 @@ class DocumentStore:
         """
         rows = [_chunk_to_row(chunk) for chunk in chunks]
         with self._lock:
-            self._conn.executemany(_INSERT, rows)
-            self._conn.commit()
+            with self._conn:
+                self._conn.executemany(_INSERT, rows)
+            self._clear_keywords()
 
     @contextmanager
     def _publication_transaction(self, transaction_id: str | None) -> Iterator[None]:
@@ -115,6 +119,7 @@ class DocumentStore:
             except BaseException:
                 self._conn.rollback()
                 raise
+            self._clear_keywords()
 
     def replace_sources(
         self, chunks: list[Chunk], *, replaced_source_ids: Iterable[str] = (), transaction_id: str | None = None,
@@ -202,10 +207,11 @@ class DocumentStore:
         Useful for cleanly re-ingesting a document.
         """
         with self._lock:
-            cur = self._conn.execute(
-                "DELETE FROM chunks WHERE source_id = ?;", (source_id,)
-            )
-            self._conn.commit()
+            with self._conn:
+                cur = self._conn.execute(
+                    "DELETE FROM chunks WHERE source_id = ?;", (source_id,)
+                )
+            self._clear_keywords()
             return cur.rowcount
 
     # ------------------------------------------------------------------
@@ -266,6 +272,47 @@ class DocumentStore:
             ).fetchall()
         return [_row_to_chunk(r) for r in rows]
 
+    def _clear_keywords(self) -> None:
+        if self._presentation_keywords is not None:
+            self._presentation_keywords.clear()
+
+    def presentation_keyword_ids(self, rows: list[str], expression: str, limit: int) -> list[str]:
+        with self._lock:
+            if self._presentation_keywords is None:
+                self._presentation_keywords = PresentationKeywords()
+            return self._presentation_keywords.search(self._conn, rows, expression, limit)
+
+    def complementary_slide_ids(self, rows: list[str], query: str, excluded: set, limit: int) -> list[str]:
+        with self._lock:
+            if self._presentation_keywords is None:
+                self._presentation_keywords = PresentationKeywords()
+            # Keep eligibility, membership, parent postings and the original passages in one database snapshot.
+            self._conn.execute("SAVEPOINT slide_keyword_snapshot")
+            try:
+                return self._presentation_keywords.slide_ids(self._conn, rows, query, excluded, limit)
+            finally:
+                self._conn.execute("RELEASE slide_keyword_snapshot")
+
+    def presentation_filenames(self) -> dict[str, str]:
+        """One original name per presentation in this workspace."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT source_id, json_extract(metadata, '$.original_filename') AS filename "
+                "FROM chunks WHERE modality = 'office' GROUP BY source_id"
+            ).fetchall()
+        return {row["source_id"]: row["filename"] for row in rows
+                if isinstance(row["filename"], str) and row["filename"].lower().endswith(".pptx")}
+
+    def chunks_on_slide(self, source_id: str, slide: int, limit: int) -> list[Chunk]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM chunks WHERE source_id = ? AND json_extract(metadata, '$.slide_number') = ? "
+                f"AND {VISIBLE_PASSAGE} "
+                "ORDER BY CASE json_extract(metadata, '$.content_kind') WHEN 'slide_text' THEN 0 "
+                "WHEN 'notes' THEN 1 ELSE 2 END, rowid LIMIT ?", (source_id, slide, limit)
+            ).fetchall()
+        return [_row_to_chunk(row) for row in rows]
+
     def get_first_chunk_by_source(self, source_id: str) -> Chunk | None:
         """Return one Chunk for source_id (cheap provenance lookup), or None."""
         with self._lock:
@@ -291,6 +338,7 @@ class DocumentStore:
 
     def close(self) -> None:
         with self._lock:
+            self._clear_keywords()
             self._conn.close()
 
     def __enter__(self) -> "DocumentStore":

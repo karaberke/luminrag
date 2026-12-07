@@ -23,7 +23,9 @@
 
 `backend/utils/` and `frontend/src/utils/` contain shared helpers. See [architecture](../code_logic.md) for data flow and [contributing](../CONTRIBUTING.md) for development guidelines.
 
-The central compute transport is backend/llm.py. FastEmbed supplies bge-small-en-v1.5 passages/query embeddings and the MiniLM ONNX cross-encoder reranker. Dense retrieval reranks its vector candidates. Graph retrieval searches graph nodes and expands connected concepts; hybrid combines graph and dense evidence. Both answer from retrieved source passages. The UI highlights the returned graph nodes. NumPy performs exact cosine search; NetworkX stores a directed multigraph, with one canonical edge per unordered semantic pair. MarkItDown converts Office/HTML/EPUB streams. The frontend uses React19, Sigma4, React Sigma6, Graphology, Dexie, fflate, Zustand and zundo.
+The central compute transport is backend/llm.py. FastEmbed supplies bge-small-en-v1.5 passages/query embeddings and the MiniLM ONNX cross-encoder reranker. Dense retrieval reranks its vector candidates. Graph retrieval searches graph nodes and expands connected concepts; hybrid combines graph and dense evidence. Both answer from retrieved source passages. The UI highlights the returned graph nodes. NumPy performs exact cosine search; NetworkX stores a directed multigraph, with one canonical edge per unordered semantic pair. PowerPoint uses its native slide structure. MarkItDown converts the remaining supported Office, HTML and EPUB streams. The frontend uses React19, Sigma4, React Sigma6, Graphology, Dexie, fflate, Zustand and zundo.
+
+The default embedding model is `BAAI/bge-small-en-v1.5`. To use the local English E5 encoder, set `vector_retriever.model` to `intfloat/e5-small-v2` in `config/llm.yaml` and rebuild the backend image. In the self-hosted Compose profile, run `docker compose --env-file .env.selfhost -f docker-compose.selfhost.yml up -d --build backend`. The build caches the selected weights. On first startup after a model switch, a self-hosted installation re-encodes the stored passages. When the old index is valid and matches the stored chunk IDs, the app saves the new vectors and reuses them on later restarts. [Lecture and public benchmark results](public-rag-benchmarks.md)
 
 Answer generation returns Markdown and supporting quotes in the same provider call. Each quote is checked against its numbered source passage before it can become a highlight. Invalid or missing quotes fall back to the source passage. PDF page offsets and slide metadata carry the location through retrieval, saved chat and document previews. React-PDF/PDF.js and docx-preview render originals lazily on the device. Word previews use a script-disabled frame, restricted resource policy and bounded archive validation.
 
@@ -41,7 +43,7 @@ generation and answer verification see the same bounded numbered passages. A
 larger budget does not guarantee answer quality or latency, and it adds no
 provider calls and changes no provider or model.
 
-`graph_extraction` in `config/llm.yaml` defaults to compact document extraction:
+`graph_extraction` in `config/llm.yaml` defaults to compact model-based extraction for documents outside the PowerPoint outline path:
 up to 64 same-source passages and 32,000 source characters per request, with
 topics, subtopics and concise concept cards produced together. The original
 retrieval passages and page/slide references stay unchanged. A slide and its
@@ -76,6 +78,45 @@ survive candidate/publication cloning, so the first question does not rebuild
 the same node embeddings. Publication of passages, graph and vectors remains
 atomic; no unfinished graph is presented as complete. Processing time depends
 on document size, CPU availability, provider latency and server queueing.
+
+### Fast answers and calculations
+
+In an indexed workspace, Fast mode with automatic routing answers standalone arithmetic locally. For example, `What is 11/5?` returns `2.2` without a provider request. It supports exact rational arithmetic, bounded integer powers and exact square roots. Questions about lecture data, specified source limits and explicit retrieval modes use the normal course reader. For multiple-choice and multipart exercises, Fast mode uses local passage search when the routing rules would otherwise ask the model to choose a retrieval mode. Explicit graph, relationship and multi-document requests keep their existing routes.
+
+Open a cited source to inspect its verified quotes. When an answer quotes several excerpts from the same passage, the source viewer lets you select each excerpt and its location. A matching quote establishes where the wording appears. Whether it supports the answer depends on the meaning of the passage.
+
+### PowerPoint lectures
+
+For a PowerPoint-only workspace, `vector_retriever.presentation_keyword_search: true` enables an optional combination of SQLite keyword and vector search with the standard five-candidate reranker. The default is `false`. Explicit figure, table and slide lookups follow the regular search path. The optional keyword index is built locally on first use.
+
+Set `vector_retriever.presentation_figure_keyword_search: true` to use the same local keyword index for figure questions. New PowerPoint imports store positions for unrotated pictures and short printed labels with explicit slide coordinates. When a question names a caption above or below a pair of adjacent pictures, the reader can inspect those two panels and link each observation to its original passage. Ambiguous layouts use the ranked previews. Existing imports still supply their original previews. Reimport a deck to add its layout information.
+
+PowerPoint ingestion reads editable text, tables, native equations, chart data and the speaker's notes in presentation order. It indexes those passages with their physical slide numbers and keeps local image previews for pictures, including grouped and cropped figures. Identical views within a deck share a preview. The Docker images include English Tesseract OCR. Transcription is bounded per deck, and small labels, equations drawn as pixels and animation can require inspection of the original.
+
+The default `graph_extraction.powerpoint_mode: outline` builds a deck and slide hierarchy locally. Other documents in the same upload retain their configured concept extraction. Choose `model` for semantic concept cards across a presentation. Both modes keep the original evidence passages for answers.
+
+Fast answers use retrieved passages and the exercise givens. For a question about a plot or diagram, the system can send up to two retrieved previews in a single additional call to the configured fast model. Choose a vision-capable fast model in Settings or use a local vision model on a self-hosted backend. Set `captioning.answer_figures: false` in `config/llm.yaml` for text and OCR only. A source quote highlights stored text. A figure reading is a model interpretation of the linked image. When the active browser workspace contains the matching PowerPoint passage and its images, opening a citation also shows those original figures.
+
+On self-hosted Compose, a 153 MiB lecture fits with `LUMINRAG_MAX_UPLOAD_BYTES=201326592` in the backend environment file (`.env.selfhost` by default). Recreate the backend after changing the value. Upload at most 20 files per batch. Self-hosted volumes keep the source files and index on the user's machine. The hosted per-file ceiling is 128 MiB, and browser backup export has a 200 MiB archive limit.
+
+For lecture questions in Fast dense mode, enable `vector_retriever.presentation_slide_context` to use related slide text and speaker notes. Enable `vector_retriever.presentation_query_facets` to search the slide titles and bodies for different parts of a question. These keyword matches share the existing reranking budget. The slide keyword index is built locally on first use and refreshed when the material changes.
+
+For figure questions, `captioning.answer_figure_max_tokens` sets the answer reader’s image response allowance independently of ingestion captions. A value of 256 gave the local reader room for two panel descriptions on tested slides. Source links for composed figures open the contributing original pictures and any matched native caption.
+
+With `generator.citation_audit` enabled, `generator.exercise_calculator` lets the existing review request supply arithmetic for exact local evaluation. Slides can establish the method and the question can supply the numbers. Check the method and its citation alongside the printed result. In Fast automatic mode, standalone requests such as “What is the mean of [4, 8, 12]?” run locally without a provider call. Lecture exports built with `intfloat/e5-small-v2` should be opened with that embedding model configured to reuse their saved vectors.
+
+For a question comparing labeled PowerPoint pictures, the reader can also use the retrieved slide’s layout to decide whether to inspect the images. It matches alternatives named anywhere in the question, a printed series, or a reference to a uniquely identifiable slide topic against the captions positioned beside its pictures. When the slide text already identifies the requested attribute, the comparison can use that text directly. When the pictures supply the answer, the visual observation includes the native caption and the user can open both original sources. For a measurement on a named slide with two distinct native pictures, the reader can inspect both originals using their slide positions. A caption can be wider than its picture or printed over it. The reader links a caption only when its native text and placement identify one original. When a claim cites two pictures together, it also links the passage containing their verified labels. On explicit questions about overall brightness it also compares the two images’ mean grayscale values locally. The feature uses the existing vision-capable captioning provider and honors `captioning.answer_figures: false`.
+
+With both `generator.citation_audit` and `generator.exercise_calculator` enabled, `generator.bind_exercise_operands: true` gives the reviewer short identifiers for numbers in the question and numbered evidence. The backend resolves those identifiers, checks source references and evaluates the bounded expression locally with exact fractions. A printed shape convention can supply its offset and stride in either direction. Count outputs must be nonnegative integers. When an exercise explicitly groups observations by value, the draft and the reviewer receive the exact observed frequencies. The reviewer still chooses the operation and applies any stated sampling conditions. The source and its stored character offsets stay intact. Set `bind_exercise_operands: false` to use the earlier arithmetic reviewer.
+
+For a local evaluation, put only presentations in the training corpus, or leave exam PDFs in the same directory and the benchmark will skip them. Pass the exam prompts and scoring references separately. Every returned passage and verified quote is written to the results for grading.
+
+```sh
+python -m scripts.benchmark_lectures build --corpus ./test_benchmark_lecture --index /tmp/lecture-index
+python -m scripts.benchmark_lectures run --index /tmp/lecture-index --cases ./questions.json --output /tmp/lecture-results.jsonl
+```
+
+Add `--generate --model MODEL` to evaluate answers with local Ollama. Add `--vision-model VISION_MODEL` to evaluate visual questions with a second local model.
 
 ### Resumable ingestion
 

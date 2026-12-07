@@ -10,7 +10,7 @@ WORKDIR /app
 
 # Self-hosted image includes the optional audio/video processors.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libgomp1 \
+    libgomp1 tesseract-ocr tesseract-ocr-eng libwmf-bin \
     libglib2.0-0 \
     libsm6 \
     libxext6 \
@@ -33,7 +33,8 @@ ENV ORT_DISABLE_TELEMETRY=1 \
 
 COPY backend/utils/models.py backend/utils/model_manifest.json backend/utils/
 COPY scripts/cache_models.py scripts/cache_models.py
-RUN python scripts/cache_models.py
+COPY config/llm.yaml config/llm.yaml
+RUN python scripts/cache_models.py --config config/llm.yaml
 
 COPY . .
 COPY --from=native /build/target/release/liblumin_native.so backend/

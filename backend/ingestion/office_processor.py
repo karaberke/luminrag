@@ -20,7 +20,7 @@ SPREADSHEET_MAIN_TYPES = frozenset({
     "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
     "application/vnd.ms-excel.template.macroEnabled.main+xml",
 })
-OFFICE_CONVERTERS = {".docx": "DocxConverter", ".pptx": "PptxConverter", ".xlsx": "XlsxConverter",
+OFFICE_CONVERTERS = {".docx": "DocxConverter", ".xlsx": "XlsxConverter",
                      ".xls": "XlsConverter", ".html": "HtmlConverter", ".htm": "HtmlConverter", ".epub": "EpubConverter"}
 
 
@@ -157,6 +157,9 @@ def _convert_office(path: Path) -> str:
 
 def process_office(path: str | Path, config: dict) -> list:
     path = Path(path)
+    if path.suffix.lower() == ".pptx":
+        from backend.ingestion.pptx_processor import process_pptx
+        return process_pptx(path, config)
     text = run_parser("office", path)
     chunks = chunk_markdown(text, path.stem, config, modality="office")
     for chunk in chunks:

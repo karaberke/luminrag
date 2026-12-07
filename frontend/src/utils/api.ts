@@ -22,11 +22,14 @@ export function apiUrl(path: string): string {
  * Browser assets resolve to known Blob URLs. Remote illustrations are limited
  * to the configured backend so imported content cannot create tracking images.
  */
-export function resolveAssetUrl(path: string | null | undefined): string | null {
+export function resolveAssetUrl(path: string | null | undefined, nodeId?: string): string | null {
   const trimmed = path?.trim()
   if (!trimmed) return null
   const cached = cachedAssetUrl(trimmed)
   if (cached) return cached
+  if (trimmed.startsWith('assets/slides/') && nodeId?.startsWith('content:pptx:')) {
+    return apiUrl(`/api/source/presentation-preview/${encodeURIComponent(nodeId)}`)
+  }
   if (/^https?:\/\//i.test(trimmed)) {
     const origin = typeof window === 'undefined' ? 'http://localhost' : window.location.origin
     const backend = new URL(`${API_BASE}/`, origin)

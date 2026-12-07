@@ -33,7 +33,7 @@ Final answer generation returns Markdown and numbered supporting quotes in one s
 
 ## Ingestion and publishing
 
-Uploads are bounded, validated and staged. PDF and slide processors preserve text/page provenance and extract bounded source images. Image uploads use the shared captioner. Markdown/text use heading-aware chunking. Microsoft's MarkItDown handles local Office/HTML/EPUB streams with plugins disabled. Hosted mode rejects audio/video; self-hosted installations can install the optional A/V requirements.
+Uploads are bounded, validated and staged. PDF and slide processors preserve text/page provenance and extract bounded source images. Image uploads use the shared captioner. Markdown/text use heading-aware chunking. PowerPoint follows presentation relationships to read slide text, speaker notes, charts, equations and bounded image previews. Tesseract supplies local image text. The default deck and slide graph reuses indexed passage vectors. MarkItDown handles the remaining supported Office, HTML and EPUB streams. Hosted mode rejects audio/video; self-hosted installations can install the optional A/V requirements.
 
 The hierarchy pipeline extracts per-document topics, then groups up to eight
 same-source passages and 6,000 source characters into one combined subtopic/content

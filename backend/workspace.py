@@ -369,7 +369,7 @@ def export_bundle(ws: Workspace) -> bytes:
     chunks = ws.store.get_all_chunks()
     validate_workspace_data(chunks, ws.graph_builder.graph)
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("manifest.json", json.dumps({"format": "lumin", "version": 1, "workspace_version": ws.version, "embedding_model": ws.embedder.model_name, "chunk_ids": [c.id for c in chunks]}))
+        archive.writestr("manifest.json", json.dumps({"format": "lumin", "version": 1, "workspace_version": ws.version, "embedding_model": ws.embedder.model_name}))
         archive.writestr("chunks.jsonl", "\n".join(c.model_copy(update={"metadata": _portable_metadata(c.metadata, ws.processed_dir)}).model_dump_json() for c in chunks))
         graph = {"association_version": 1, "node_schema_version": NODE_SCHEMA_VERSION, "nodes": [{"id": key, **attrs, "illustration_path": _portable_asset(attrs.get("illustration_path"), ws.processed_dir)} for key, attrs in ws.graph_builder.graph.nodes(data=True)], "edges": [{"source": u, "target": v, "key": k, **attrs} for u, v, k, attrs in ws.graph_builder.graph.edges(keys=True, data=True)]}
         archive.writestr("graph.json", json.dumps(graph))
@@ -467,25 +467,40 @@ def read_bundle(data: bytes) -> tuple[dict, list[Chunk], nx.MultiDiGraph, dict[s
         return manifest, chunks, graph, files
 
 
-def import_bundle(ws: Workspace, data: bytes) -> None:
-    manifest, chunks, graph, files = read_bundle(data)
-    validate_workspace_data(chunks, graph)
-    candidate = VectorIndex(ws.embedder)
-    # Reuse portable vectors only through the index's validating load API.
-    if chunks and manifest.get("embedding_model") == ws.embedder.model_name and "embeddings.npy" in files:
+def _bundle_index(ws: Workspace, chunks: list[Chunk], manifest: dict, files: dict[str, bytes]) -> VectorIndex:
+    index = VectorIndex(ws.embedder)
+    if not chunks:
+        return index
+    if manifest.get("embedding_model") == ws.embedder.model_name and "embeddings.npy" in files:
+        has_order = "embedding_ids.json" in files or "chunk_ids" in manifest
+        ids = (json.loads(files["embedding_ids.json"]) if "embedding_ids.json" in files
+               else manifest.get("chunk_ids", [chunk.id for chunk in chunks]))
+        if (not isinstance(ids, list) or not all(isinstance(cid, str) for cid in ids)
+                or len(ids) != len(chunks) or set(ids) != {c.id for c in chunks}):
+            raise ValueError("Embedding IDs do not match chunks.")
         candidate_path = ws.staging_dir / f"import-{uuid.uuid4().hex}.npy"
         try:
             candidate_path.write_bytes(files["embeddings.npy"])
-            ids = json.loads(files.get("embedding_ids.json", json.dumps(manifest.get("chunk_ids", [c.id for c in chunks])).encode()))
-            if set(ids) != {c.id for c in chunks}:
-                raise ValueError("Embedding IDs do not match chunks.")
-            candidate_path.with_suffix(".json").write_text(json.dumps({"version": 1, "model": ws.embedder.model_name, "chunk_ids": ids}), encoding="utf-8")
-            candidate.load(candidate_path)
+            candidate_path.with_suffix(".json").write_text(json.dumps({
+                "version": 1, "model": ws.embedder.model_name, "chunk_ids": ids,
+            }), encoding="utf-8")
+            index.load(candidate_path)
         finally:
             candidate_path.unlink(missing_ok=True)
             candidate_path.with_suffix(".json").unlink(missing_ok=True)
-    elif chunks:
-        candidate.build(chunks)
+        if has_order:
+            return index
+        # The matrix is valid but its row order is unknown. Rebuild from the
+        # original text so that retrieval and citations agree after restore.
+        index = VectorIndex(ws.embedder)
+    index.build(chunks)
+    return index
+
+
+def import_bundle(ws: Workspace, data: bytes) -> None:
+    manifest, chunks, graph, files = read_bundle(data)
+    validate_workspace_data(chunks, graph)
+    candidate = _bundle_index(ws, chunks, manifest, files)
     # Metadata is data, never a capability to read a host file. Accept only
     # bundle-owned images, then remap them into this workspace's temp folder.
     for chunk in chunks:

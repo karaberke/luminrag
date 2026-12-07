@@ -27,6 +27,20 @@
         }
       }
     },
+    "intfloat/e5-small-v2": {
+      "repo_id": "intfloat/e5-small-v2",
+      "revision": "ffb93f3bd4047442299a41ebb6fa998a38507c52",
+      "files": {
+        "onnx/model_qint8_avx512_vnni.onnx": {
+          "sha256": "ac5f66639a9975db4cbf37f0bc9322eb1459920cc3c8f854caef822a9a652997",
+          "size": 34118638
+        },
+        "tokenizer.json": {
+          "sha256": "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66",
+          "size": 711396
+        }
+      }
+    },
     "Xenova/ms-marco-MiniLM-L-6-v2": {
       "repo_id": "Xenova/ms-marco-MiniLM-L-6-v2",
       "revision": "a09144355adeed5f58c8ed011d209bf8ee5a1fec",

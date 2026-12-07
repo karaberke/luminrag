@@ -68,15 +68,23 @@ def _graph_batches(chunks: list[Chunk], max_chars: int, max_passages: int, *, ke
 def _hard_split(text: str, max_chars: int) -> list[str]:
     """
     Last-resort split for a single paragraph that exceeds max_chars.
-    Tries to break at the nearest sentence boundary ('. ') before the limit;
-    falls back to a hard character cut.
+    Prefer sentence and word boundaries. Split inside a word only if it exceeds
+    the entire character budget.
     """
     parts: list[str] = []
     offset = 0
     length = len(text)
     while length - offset > max_chars:
-        split_at = text.rfind(". ", offset, offset + max_chars)
-        split_at = (split_at + 1) if split_at != -1 else offset + max_chars
+        limit = offset + max_chars
+        sentence_end = text.rfind(". ", offset, limit + 1)
+        if sentence_end != -1:
+            split_at = sentence_end + 1
+        else:
+            split_at = limit
+            while split_at > offset and not text[split_at].isspace():
+                split_at -= 1
+            if split_at == offset:
+                split_at = limit
         piece = text[offset:split_at].strip()
         if piece:
             parts.append(piece)

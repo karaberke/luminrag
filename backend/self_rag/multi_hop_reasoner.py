@@ -158,7 +158,7 @@ def _retrieve_hybrid(
     vector = None
     if embedder is not None and getattr(vector_index, "embedder", None) is embedder and graph_builder.graph:
         vector = query_embedding(embedder, sub_q)
-    dense_result = retrieve_dense(sub_q, vector_index, store, config, query_vector=vector)
+    dense_result = retrieve_dense(sub_q, vector_index, store, config, query_vector=vector, presentation_keywords=False)
     graph_result = retrieve_graph(sub_q, graph_builder, store, embedder, config,
                                   query_vector=vector, source_limit=source_limit)
     return _merge_results([dense_result, graph_result])

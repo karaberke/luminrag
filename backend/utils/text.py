@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 
 _INLINE_MARKUP = re.compile(r"\*\*|__|~~|`{1,3}|\*|_")
@@ -77,3 +78,23 @@ def node_text(attrs: dict, key: str = "") -> str:
     if attrs.get("raw_excerpt"):
         text += "\nExcerpt: " + str(attrs["raw_excerpt"])
     return text
+
+
+def is_outline_node(key: str) -> bool:
+    return key.startswith(("topic:pptx:", "content:pptx:"))
+
+
+def outline_signature(attrs: dict, key: str) -> str:
+    """Invalidate source-vector reuse after any edit to a slide's semantic fields."""
+    return hashlib.sha256(node_text(attrs, key).encode("utf-8")).hexdigest()
+
+
+def outline_passage(attrs: dict, key: str) -> str | None:
+    if (key.startswith("content:pptx:") and attrs.get("raw_excerpt")
+            and attrs.get("outline_signature") == outline_signature(attrs, key)):
+        return attrs["raw_excerpt"]
+    return None
+
+
+def graph_embedding_text(attrs: dict, key: str) -> str:
+    return outline_passage(attrs, key) or node_text(attrs, key)

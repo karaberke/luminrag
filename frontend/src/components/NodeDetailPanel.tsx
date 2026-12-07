@@ -89,7 +89,7 @@ export default function NodeDetailPanel({
   const connections = edges.filter((e) => e.source === node.id || e.target === node.id)
   const keyTerms = (node.key_terms ?? []).filter((t) => t && t.trim())
   const rawExcerpt = (node.raw_excerpt ?? '').trim()
-  const illustrationSrc = resolveAssetUrl(node.illustration_path)
+  const illustrationSrc = resolveAssetUrl(node.illustration_path, node.id)
 
   const handleDeleteNode = () => {
     if (!confirmDelete) { setConfirmDelete(true); return }

@@ -11,7 +11,29 @@ if TYPE_CHECKING:
     from backend.schemas import CitationSpan
 
 
-def evidence_metadata(chunk: Chunk, citation: CitationSpan | None = None) -> dict:
+def _verified_excerpt(chunk: Chunk, citation: CitationSpan) -> dict | None:
+    """Return an original-text excerpt and any narrower PDF page range."""
+    start, end, quote = citation.quote_start, citation.quote_end, citation.quote
+    if (citation.chunk_id != chunk.id or type(start) is not int or type(end) is not int
+            or not 0 <= start < end <= min(len(chunk.text), MAX_CHUNK_TEXT_CHARACTERS)
+            or not isinstance(quote, str) or not quote.strip() or chunk.text[start:end] != quote):
+        return None
+    excerpt = {"quote": quote, "quote_start": start, "quote_end": end}
+    pages = []
+    spans = chunk.metadata.get("page_spans")
+    if isinstance(spans, list):
+        for span in spans:
+            if not isinstance(span, (list, tuple)) or len(span) != 3 or not all(type(v) is int for v in span):
+                continue
+            first, last, page = span
+            if 0 <= first < last <= len(chunk.text) and 0 < page <= 1_000_000 and first < end and last > start:
+                pages.append(page)
+    if pages:
+        excerpt.update(page=min(pages), page_end=max(pages))
+    return excerpt
+
+
+def evidence_metadata(chunk: Chunk, citation: CitationSpan | None = None, *additional: CitationSpan) -> dict:
     metadata = chunk.metadata or {}
     locations = {
         "page": metadata.get("page_number") or metadata.get("page_start"),
@@ -29,21 +51,18 @@ def evidence_metadata(chunk: Chunk, citation: CitationSpan | None = None) -> dic
     if locations["page_end"] is not None and locations["page"] is not None and locations["page_end"] < locations["page"]:
         locations["page_end"] = None
     quote_fields = {"quote": None, "quote_start": None, "quote_end": None}
-    if citation is not None:
-        start, end, quote = citation.quote_start, citation.quote_end, citation.quote
-        if citation.chunk_id == chunk.id and isinstance(start, int) and isinstance(end, int) and not isinstance(start, bool) and not isinstance(end, bool) and 0 <= start < end <= min(len(chunk.text), MAX_CHUNK_TEXT_CHARACTERS) and isinstance(quote, str) and quote.strip() and chunk.text[start:end] == quote:
-            quote_fields.update(quote=quote, quote_start=start, quote_end=end)
-            pages = []
-            spans = metadata.get("page_spans")
-            if isinstance(spans, list):
-                for span in spans:
-                    if not isinstance(span, (list, tuple)) or len(span) != 3:
-                        continue
-                    span_start, span_end, page = span
-                    if all(isinstance(value, int) and not isinstance(value, bool) for value in span) and 0 <= span_start < span_end <= len(chunk.text) and 0 < page <= 1_000_000 and span_start < end and span_end > start:
-                        pages.append(page)
-            if pages:
-                locations.update(page=min(pages), page_end=max(pages))
+    valid = []
+    for item in (citation, *additional):
+        if item is not None and (excerpt := _verified_excerpt(chunk, item)) is not None:
+            valid.append(excerpt)
+            if len(valid) == 4:
+                break
+    if valid:
+        quote_fields.update(valid[0])
+    if len(valid) > 1:
+        quote_fields["additional_quotes"] = [
+            {"page": locations["page"], "page_end": locations["page_end"], **excerpt} for excerpt in valid[1:]
+        ]
     labels = {
         "source_filename": metadata.get("original_filename") or metadata.get("source_filename"),
         "title": metadata.get("title") or metadata.get("slide_title"),

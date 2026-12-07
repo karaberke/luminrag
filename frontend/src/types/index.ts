@@ -94,6 +94,7 @@ export interface EvidenceChunk {
   quote?: string | null
   quote_start?: number | null
   quote_end?: number | null
+  additional_quotes?: { quote: string; quote_start: number; quote_end: number; page?: number | null; page_end?: number | null }[]
   retrieval_source?: 'dense' | 'graph' | 'both' | null
   relevancy_score?: number | null  // cosine similarity 0–1, set when reranker ran
 }

@@ -36,7 +36,8 @@ from backend.retrieval.embedder import Embedder, query_embedding
 from backend.schemas import GraphTriple, RetrievalResult
 from backend.utils.query_intent import multi_document_source_limit
 from backend.utils.resources import reserve_model_resource
-from backend.utils.text import node_text as _node_text
+from backend.utils.text import graph_embedding_text as _node_text, outline_passage
+from backend.retrieval.vector_retriever import VectorIndex
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +95,24 @@ def copy_node_embeddings(source: nx.MultiDiGraph, target: nx.MultiDiGraph) -> No
 
 
 _LEAF_RELATIONS = frozenset({"EVIDENCE_OF"})
+
+
+def seed_presentation_embeddings(graph: nx.MultiDiGraph, embedder: Embedder, index: VectorIndex) -> None:
+    """Seed only exact live-index matches into this graph's private cache."""
+    if index.embedder is not embedder:
+        return
+    with reserve_node_embeddings():
+        cache = _graph_caches.get(graph)
+        if cache is None or cache[0] is not embedder:
+            cache = _graph_caches[graph] = (embedder, {}, {})
+        _, vectors, cached_texts = cache
+        for key, attrs in graph.nodes(data=True):
+            text = outline_passage(attrs, key)
+            if text is None or cached_texts.get(key) == text:
+                continue
+            vector = index.copy_presentation_vector(text, embedder)
+            if vector is not None:
+                vectors[key], cached_texts[key] = vector, text
 
 
 def warm_up(graph: nx.MultiDiGraph, embedder: Embedder) -> None:
@@ -488,7 +507,7 @@ def retrieve_graph(
             add_ids(data.get("source_chunk_ids") or [])
 
     chunks = [chunk.model_copy(update={"metadata": {**chunk.metadata, "retrieval_source": "graph"}})
-              for chunk in store.get_chunks_by_ids(all_chunk_ids)]
+              for chunk in store.get_chunks_by_ids(all_chunk_ids) if not chunk.hidden_picture]
 
     logger.info(
         f"Graph retrieval: {len(subgraph_nodes)} nodes, "

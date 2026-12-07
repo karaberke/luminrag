@@ -15,6 +15,7 @@ backend/*lumin_native.*
 .git/
 .pytest_cache/
 .tmp/
+test_benchmark_lecture/
 frontend/tests/
 backend/tests/
 *.lumin

@@ -15,7 +15,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     XDG_CACHE_HOME=/tmp/lumin-cache \
     HOME=/home/lumin
 
-RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 tesseract-ocr tesseract-ocr-eng libwmf-bin \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 1000 lumin
 
@@ -26,7 +26,8 @@ RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r requireme
 ENV ORT_DISABLE_TELEMETRY=1
 COPY backend/utils/models.py backend/utils/model_manifest.json backend/utils/
 COPY scripts/cache_models.py scripts/cache_models.py
-RUN python scripts/cache_models.py
+COPY config/llm.yaml config/llm.yaml
+RUN python scripts/cache_models.py --config config/llm.yaml
 ENV HF_HUB_OFFLINE=1 LUMIN_MODEL_THREADS=2
 COPY backend/ backend/
 COPY --from=native /build/target/release/liblumin_native.so backend/

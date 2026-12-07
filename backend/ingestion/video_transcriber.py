@@ -99,7 +99,9 @@ def _extract_keyframes_local(
         raise ValueError("Video similarity threshold must be between zero and one.")
     if not math.isfinite(sample_fps) or not 0 < sample_fps <= 2:
         raise ValueError("Video sampling rate must be between zero and two frames per second.")
-    cap = cv2.VideoCapture(str(video_path), cv2.CAP_FFMPEG)
+    # The isolated decoder has a memory limit. Automatic FFmpeg threading can
+    # exhaust it before the first frame on a many-core host.
+    cap = cv2.VideoCapture(str(video_path), cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, 1])
     native_fps = cap.get(cv2.CAP_PROP_FPS)
     frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
     width, height = cap.get(cv2.CAP_PROP_FRAME_WIDTH), cap.get(cv2.CAP_PROP_FRAME_HEIGHT)

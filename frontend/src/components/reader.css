@@ -194,6 +194,17 @@
   max-height: 52dvh;
 }
 
+.reader-slide-figures {
+  display: grid;
+  gap: 1rem;
+  justify-items: start;
+}
+
+.reader-slide-figures img {
+  max-width: 100%;
+  height: auto;
+}
+
 .reader-source-status {
   margin: 0.5rem 0;
   font-size: 0.8rem;

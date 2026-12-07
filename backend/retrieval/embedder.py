@@ -1,7 +1,7 @@
 """
 Shared embedding layer used by both retrieval modules.
 
-Wraps FastEmbed ONNX with L2-normalised output so that inner product
+Wraps CPU ONNX encoders with L2-normalised output so that inner product
 equals cosine similarity for NumPy exact search and for the
 relevance-guided BFS in graph_retriever.
 
@@ -20,6 +20,7 @@ from contextlib import contextmanager
 
 import numpy as np
 
+from backend.retrieval.e5 import E5Model, MODEL_NAME as E5_MODEL_NAME
 from backend.utils.resources import (
     NATIVE_CPU_MEM_ARENA,
     ModelResourcesBusy,
@@ -28,28 +29,35 @@ from backend.utils.resources import (
 )
 from backend.utils.models import pinned_model_path
 
+BGE_MODEL_NAME = "BAAI/bge-small-en-v1.5"
+PINNED_EMBEDDING_MODELS = (BGE_MODEL_NAME, E5_MODEL_NAME)
+
 # Small native batches keep peak RSS of 512-token passages within 2 GiB.
 EMBEDDING_BATCH_SIZE = 16
 
 
 class Embedder:
     """
-    Thin wrapper around a FastEmbed ONNX model.
+    Batched, serialized inference with a pinned retrieval model.
     All embeddings are L2-normalised on output so cosine similarity
     reduces to inner product.
     """
 
-    def __init__(self, model_name: str = "BAAI/bge-small-en-v1.5") -> None:
-        from fastembed import TextEmbedding
+    def __init__(self, model_name: str = BGE_MODEL_NAME) -> None:
         if model_name == "all-MiniLM-L6-v2":
             model_name = "sentence-transformers/all-MiniLM-L6-v2"
         self._model_name = model_name
         threads = min(8, max(1, int(os.getenv("LUMIN_MODEL_THREADS", "2"))))
         with reserve_native_inference():
-            self._model = TextEmbedding(model_name=model_name, threads=threads,
-                                        specific_model_path=str(pinned_model_path(model_name)),
-                                        enable_cpu_mem_arena=NATIVE_CPU_MEM_ARENA)
-        self._dimension = TextEmbedding.get_embedding_size(model_name)
+            snapshot = pinned_model_path(model_name)
+            if model_name == E5_MODEL_NAME:
+                self._model = E5Model(snapshot, threads)
+                self._dimension = self._model.dimension
+            else:
+                from fastembed import TextEmbedding
+                self._model = TextEmbedding(model_name=model_name, threads=threads, specific_model_path=str(snapshot),
+                                            enable_cpu_mem_arena=NATIVE_CPU_MEM_ARENA)
+                self._dimension = TextEmbedding.get_embedding_size(model_name)
         # ONNX/tokenizer inference is serialized independently of state locks.
         self._inference_condition = threading.Condition()
         self._inference_active = False
@@ -117,7 +125,7 @@ class Embedder:
         return np.ascontiguousarray(vecs / np.maximum(norms, np.finfo(np.float32).tiny), dtype=np.float32)
 
     def embed_query(self, text: str) -> np.ndarray:
-        """Encode a query using BGE's retrieval prefix, not the passage API."""
+        """Apply the selected model's query encoding convention."""
         with self._reserve_inference(), reserve_native_inference():
             vecs = np.asarray(list(self._model.query_embed(text)), dtype=np.float32)
         return self._normalize(vecs)[0]

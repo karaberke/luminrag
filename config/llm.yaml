@@ -23,8 +23,18 @@ pdf_processor:
   min_heading_size: 14     # font pt size at or above which a line is treated as a heading
 
 vector_retriever:
-  model: BAAI/bge-small-en-v1.5    # FastEmbed ONNX; English retrieval, 384 dimensions
+  model: BAAI/bge-small-en-v1.5    # Self-host alternative: intfloat/e5-small-v2. Rebuild the image after changing.
   top_k: 5
+  # On PPTX-only workspaces, ordinary five-passage dense searches can blend in SQLite
+  # keyword matches. Figure, table, slide, and multi-document lookups keep their usual path.
+  # Opt in to compare on your courses. Extra retrieval hits can still hurt answer grounding.
+  presentation_keyword_search: false
+  # Blend local keyword and vector hits for explicit PowerPoint figure questions, independently of ordinary text search.
+  presentation_figure_keyword_search: false
+  # Fast dense queries can read complete PowerPoint slides, including notes and picture text.
+  presentation_slide_context: false
+  # On presentation workspaces, give two reranking slots to complementary slides found by keyword search.
+  presentation_query_facets: false
 
 reranker:
   model: Xenova/ms-marco-MiniLM-L-6-v2  # FastEmbed ONNX cross-encoder
@@ -44,6 +54,9 @@ query_router:
   llm_max_tokens: 50
 
 generator:
+  citation_audit: false       # one additional provider call to edit a grounded answer against its sources
+  exercise_calculator: false  # optional exact arithmetic within that same review
+  bind_exercise_operands: true  # resolve calculation inputs against the question and cited evidence
   # OpenRouter defaults to prompt JSON for arbitrary models. To require native
   # schema/tool support explicitly, set structured_mode: native | tools | json.
   # structured_mode: md_json
@@ -98,6 +111,7 @@ entity_extractor:
 # ----------------------------------------------------------------------
 
 graph_extraction:
+  powerpoint_mode: outline        # authored deck/slide hierarchy; model uses the concept extractor
   mode: compact                   # integrated topics + concise source-grounded concept cards
   local_mode: combined             # private Ollama: compact requires an operator-configured large context
   max_batch_passages: 64           # original citation passages are never merged

@@ -153,6 +153,7 @@ backend/data/*
 .DS_Store*
 *.local
 .tmp/
+/test_benchmark_lecture/
 *.lumin
 reports/
 research_notes/

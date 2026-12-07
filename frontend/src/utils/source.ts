@@ -16,6 +16,36 @@ export function validatedEvidenceQuote(chunk: EvidenceChunk): string | null {
   return chunk.text.includes(chunk.quote) ? chunk.quote : null
 }
 
+/** Each selectable quote carries its own original-document location. */
+export function evidenceQuoteChoices(chunk: EvidenceChunk): EvidenceChunk[] {
+  if (!chunk.additional_quotes?.length) return [chunk]
+  const choices = [chunk, ...chunk.additional_quotes.map(excerpt => ({
+    ...chunk, ...excerpt, page: excerpt.page, page_end: excerpt.page_end,
+  }))]
+  const verified = choices.filter(choice => validatedEvidenceQuote(choice) !== null)
+  return verified.length ? verified : [chunk]
+}
+
+/** Look up the original figures attached to this exact passage in the current browser bundle. */
+export function presentationFigures(chunk: EvidenceChunk): string[] {
+  if (chunk.modality !== 'office' || !chunk.slide_number) return []
+  const passage = cachedPassage(chunk.id)
+  const meta = passage?.metadata
+  if (!passage || passage.source_id !== chunk.source || passage.text !== chunk.text ||
+      meta?.slide_number !== chunk.slide_number || typeof meta.original_filename !== 'string' ||
+      !meta.original_filename.toLowerCase().endsWith('.pptx') ||
+      (chunk.source_filename && meta.original_filename !== chunk.source_filename) ||
+      !Array.isArray(meta.image_paths)) return []
+  const figures = new Set<string>()
+  for (const path of meta.image_paths) {
+    if (typeof path !== 'string' || !/^assets\/slides\/[^/\\]+\/slide_\d{4,}\.jpg$/.test(path)) continue
+    const url = cachedAssetUrl(path)
+    if (url) figures.add(url)
+    if (figures.size === 4) break
+  }
+  return [...figures]
+}
+
 /** Untrusted markdown must not make automatic requests to external image hosts. */
 export function trustedMarkdownImageUrl(source: string | undefined): string | null {
   if (!source) return null

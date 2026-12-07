@@ -50,6 +50,12 @@ KEYFRAME_LIMITS = ProcessLimits(seconds=120, memory_bytes=1024 * MIB)
 PDF_LIMITS = ProcessLimits(seconds=60, memory_bytes=512 * MIB, stdout_bytes=32 * MIB)
 
 
+def parser_limits(kind: str) -> ProcessLimits:
+    """Both the parent watchdog and the isolated worker enforce the same budget."""
+    return {"office": DOCUMENT_LIMITS, "pptx": DOCUMENT_LIMITS, "whisper": WHISPER_LIMITS,
+            "keyframes": KEYFRAME_LIMITS, "pdf": PDF_LIMITS, "slides": PDF_LIMITS}[kind]
+
+
 def _child_environment() -> dict[str, str]:
     # Parser processes do not need provider keys, session tokens or arbitrary
     # inherited Python startup hooks. Keep only OS/model-cache necessities.
@@ -182,8 +188,7 @@ def apply_worker_limits(limits: ProcessLimits) -> None:
 
 def run_parser(kind: str, path: Path, *, options: dict | None = None) -> object:
     """Use the fixed worker entry point; never pass caller credentials/config."""
-    limits = {"office": DOCUMENT_LIMITS, "whisper": WHISPER_LIMITS, "keyframes": KEYFRAME_LIMITS,
-              "pdf": PDF_LIMITS, "slides": PDF_LIMITS}[kind]
+    limits = parser_limits(kind)
     payload = json.dumps({"kind": kind, "path": str(path.resolve()), "options": options or {}}).encode("utf-8")
     if len(payload) > 64 * 1024:
         raise ValueError("Parser options exceed the processing limit.")
