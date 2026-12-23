@@ -65,15 +65,15 @@ covers, its key ideas, and its relevance within the broader topic.
 For math, chemistry, or physics notation, use LaTeX syntax: inline as
 $x^2$, block as $$...$$. Use markdown for emphasis, lists, or code.
 
-Return ONLY a JSON array. Each element must have keys:
+Return one JSON object with an "items" array. Each item must have keys:
   "name"           : short display name (1-6 words)
   "summary"        : 2-3 sentence description of what this subtopic covers (LaTeX/markdown allowed)
   "parent_topic"   : name of the parent Topic from the list above, or ""
   "parent_subtopic": name of another subtopic this one nests UNDER, or ""
 
-If the chunk introduces no Subtopics, return: []
+If the chunk introduces no Subtopics, return {{"items":[]}}.
 
-Example: [{{"name":"Shortest Paths","summary":"Algorithms for finding minimum-weight paths in graphs. Key methods include Dijkstra and Bellman-Ford, which differ in their handling of negative-weight edges.","parent_topic":"Graph Theory","parent_subtopic":""}}]\
+Example: {{"items":[{{"name":"Shortest Paths","summary":"Algorithms for finding minimum-weight paths in graphs. Key methods include Dijkstra and Bellman-Ford, which differ in their handling of negative-weight edges.","parent_topic":"Graph Theory","parent_subtopic":""}}]}}\
 """
 
 
@@ -114,7 +114,7 @@ def subtopic_proposals_from_entries(
             parent_topic = str(entry.get("parent_topic", "")).strip()
             parent_subtopic = str(entry.get("parent_subtopic", "")).strip()
         except (KeyError, TypeError, ValueError):
-            logger.debug(f"Skipping malformed subtopic entry: {entry}")
+            logger.debug("Skipping malformed subtopic entry.")
             continue
 
         proposals.append(
@@ -162,15 +162,9 @@ def extract_subtopics(
 
     resolver = SynonymResolver(existing_names or [], embedder, threshold)
 
-    def extract(chunk: Chunk) -> list[SubtopicProposal]:
-        try:
-            return _extract_for_chunk(chunk, topic_names, cfg, max_per_chunk, resolver)
-        except Exception as exc:
-            logger.warning("Subtopic extraction failed (%s)", type(exc).__name__)
-            return []
-
     all_proposals = [proposal for batch in map_bounded(
-        extract, chunks, max_workers=max_workers, on_completed=on_completed,
+        lambda chunk: _extract_for_chunk(chunk, topic_names, cfg, max_per_chunk, resolver),
+        chunks, max_workers=max_workers, on_completed=on_completed,
     ) for proposal in batch]
 
     # Deduplicate by resolved name — merge source_chunk_ids, keep longest summary

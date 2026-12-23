@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 224" fill="none">
+  <defs>
+    <radialGradient id="space"><stop stop-color="#675b9e"/><stop offset="1" stop-color="#1f2446"/></radialGradient>
+    <radialGradient id="sun"><stop offset="0" stop-color="#fffce6"/><stop offset=".38" stop-color="#fff5cb"/><stop offset=".43" stop-color="#fac491"/><stop offset="1" stop-color="#ee8950" stop-opacity="0"/></radialGradient>
+    <pattern id="stars" width="119" height="83" patternUnits="userSpaceOnUse" fill="#fff7dc">
+      <circle cx="14" cy="19" r="1.4"/><circle cx="64" cy="69" r="1.2"/><circle cx="25" cy="43" r=".8"/><circle cx="78" cy="28" r=".7"/><circle cx="110" cy="64" r=".9"/>
+    </pattern>
+    <path id="orbit" d="M-69 0C-55-62 100-56 123-4S22 83-114 50-196-72-75-97" stroke-width="2"/>
+  </defs>
+  <path fill="url(#space)" d="M0 0h560v224H0z"/><path fill="url(#stars)" d="M0 0h560v224H0z"/>
+  <g transform="translate(280 112) rotate(-17)">
+    <g stroke="#c8bfff" opacity=".6">
+      <ellipse rx="247" ry="90"/><ellipse rx="214" ry="77"/><ellipse rx="182" ry="66"/>
+    </g>
+    <use href="#orbit" stroke="#ffd9a0"/><use href="#orbit" transform="rotate(180)" stroke="#a6e5fc"/>
+    <circle cx="-69" r="72" fill="url(#sun)"/>
+    <circle cx="69" r="57" fill="url(#sun)"/><circle cx="69" r="24" fill="#cbf4ff"/>
+    <path d="M69-52V52M16 0H122" stroke="#f7fcff" opacity=".8"/>
+    <circle cx="-69" r="25" fill="#fff4c5"/><circle cx="69" r="16" fill="#f4ffff"/>
+  </g>
+</svg>

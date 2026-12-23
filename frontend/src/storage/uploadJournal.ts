@@ -16,7 +16,7 @@ export interface UploadJournal {
   message?: string
   committing: boolean
   needsProvider?: boolean
-  provider: Omit<LlmSettings, 'key'> & { usedKey: boolean }
+  provider: Omit<LlmSettings, 'key'> & { usedKey: boolean; connectionId?: string }
 }
 
 export const canTransfer = (j: UploadJournal) => j.phase !== 'paused' && j.phase !== 'error'

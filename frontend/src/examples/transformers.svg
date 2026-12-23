@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 224" fill="none">
+  <defs>
+    <linearGradient id="field" x2=".9" y2="1"><stop stop-color="#112e3c"/><stop offset="1" stop-color="#235a56"/></linearGradient>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="4" cy="4" r="1" fill="#a0e0bb" opacity=".45"/></pattern>
+    <g id="links" stroke="#a1d6bb" stroke-width="1.4" opacity=".6">
+      <path d="M0 0C85 0 107 -66 192 -66M0 0C85 0 107 0 192 0M0 0C85 0 107 66 192 66"/>
+    </g>
+    <g id="token"><rect x="-35" y="-15" width="70" height="30" rx="8" fill="#b9dfcc"/><path d="M-21 -3h14m6 0h21m-41 7h31" stroke="#27595b" stroke-width="3.5" stroke-linecap="round"/></g>
+    <g id="stack"><rect x="-17" y="-17" width="34" height="34" rx="8" fill="#91ccb9"/><path d="M-9 6V0M-3 6V-8M3 6V-2M9 6V-5" stroke="#205552" stroke-width="3"/></g>
+  </defs>
+  <path fill="url(#field)" d="M0 0h560v224H0z"/><path fill="url(#grid)" d="M0 0h560v224H0z"/>
+  <g transform="translate(88 112)">
+    <use href="#links" y="-66"/><use href="#links"/><use href="#links" y="66"/>
+    <use href="#links" x="192" y="-66"/><use href="#links" x="192"/><use href="#links" x="192" y="66"/>
+    <path d="M0 66C92 66 105 0 192 0S300 -66 384 -66" stroke="#ffcb79" stroke-width="4.5"/>
+    <use href="#token" y="-66"/><use href="#token"/><use href="#token" y="66"/>
+    <use href="#stack" x="192" y="-66"/><use href="#stack" x="192" y="66"/>
+    <circle cx="192" r="23" fill="#ffcf80"/><circle cx="192" r="10" fill="#9d502f"/>
+    <use href="#stack" x="384"/><use href="#stack" x="384" y="66"/>
+    <rect x="367" y="-83" width="34" height="34" fill="#ffcf80" rx="8"/><path d="M374 -65l8 7 13 -16" stroke="#874624" stroke-width="4" stroke-linecap="round"/>
+  </g>
+</svg>

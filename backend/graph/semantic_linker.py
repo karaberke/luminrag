@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from backend.graph._llm import safe_call_json
 from backend.graph.schema import RelatedToProposal
+from backend.llm import LLMError
 from backend.schemas import Chunk
 from backend.utils.associations import MAX_CHUNK_IDENTIFIER_LENGTH
 from backend.utils.jobs import ingestion_workers, map_bounded
@@ -87,7 +88,7 @@ or describes different meanings of an ambiguous name without a real connection.
 Pairs (index: A  ↔  B):
 {pairs_block}
 
-Return a decision for each pair in the required items array. Include:
+Return one JSON object with an "items" array of decisions, one for each pair. Include:
   "index"      : the pair index above
   "related"    : true or false
   "confidence" : 0.0-1.0
@@ -280,7 +281,11 @@ def link_nodes(
         # Re-index batch 0..len(batch)-1 so the LLM indices map cleanly.
         indexed = [(i, a, b) for i, (_, a, b, _) in enumerate(batch)]
         prompt = _PROMPT.format(pairs_block=_build_pairs_block(indexed))
-        return safe_call_json(prompt, cfg, max_tokens=cfg.get("max_tokens", 2048), response_model=_ConnectionItems)
+        try:
+            return safe_call_json(prompt, cfg, max_tokens=cfg.get("max_tokens", 2048), response_model=_ConnectionItems)
+        except LLMError:
+            logger.warning("Skipping optional links after a provider failure.")
+            return []
 
     worker_cfg = {**config.get("graph_extraction", {}), **cfg}
     responses = map_bounded(verify, batches, max_workers=ingestion_workers(worker_cfg))

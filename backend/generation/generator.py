@@ -13,12 +13,12 @@ from __future__ import annotations
 
 import logging
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from backend.generation.citation_audit import audit_answer
 from backend.generation.grouped_observations import input_note
 from backend.generation.visual_context import include_figure_reading
-from backend.llm import structured
+from backend.llm import LLMError, structured
 from backend.schemas import ProposedQuote as _AnswerCitation
 from backend.schemas import GenerationResult, ReflectionVerdict, RetrievalResult
 from backend.self_rag.self_rag_reflector import reflect_answer
@@ -43,6 +43,13 @@ logger = logging.getLogger(__name__)
 class _AnswerOutput(BaseModel):
     citations: list[_AnswerCitation] = Field(max_length=32, description="Exact passage excerpts supporting the answer.")
     answer: str = Field(min_length=1, description="The complete Markdown answer, preserving numbered citations [N].")
+
+    @field_validator("answer")
+    @classmethod
+    def _check_markdown(cls, answer: str) -> str:
+        if any(ord(char) < 32 and char not in "\n\r\t" for char in answer):
+            raise ValueError("Invalid control character in the answer.")
+        return answer
 
 
 # Room for a complete structured answer with quotes; explicit settings win.
@@ -206,11 +213,9 @@ def generate(
         citations = context.verified_quotes(output.citations, cited_ids, answer=answer)
     except Exception as exc:
         failed = True
-        logger.error(f"LLM generation failed: {exc}")
-        answer = (
-            "I'm sorry, I was unable to generate a response at this time. "
-            "Please try again later."
-        )
+        logger.error("LLM generation failed (%s)", type(exc).__name__)
+        detail = str(exc) if isinstance(exc, LLMError) else "Please try again later."
+        answer = f"I was unable to generate a response. {detail}"
 
     revision = None
     if not failed and context.requires_sources and cfg.get("citation_audit") is True:

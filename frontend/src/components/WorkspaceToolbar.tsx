@@ -11,6 +11,7 @@ type Props = {
   disabled?: boolean
   canLeaveFailedSelection?: boolean
   onSettings: () => void
+  onExamples: () => void
   onAddMaterials: () => void
   onToggleGraph: () => void
   readingSize: number
@@ -27,6 +28,7 @@ export default function WorkspaceToolbar({
   disabled = false,
   canLeaveFailedSelection = false,
   onSettings,
+  onExamples,
   onAddMaterials,
   onToggleGraph,
   graphOpen,
@@ -277,6 +279,7 @@ export default function WorkspaceToolbar({
                   </select>
                 </label>
                 <button className="reader-menu-item" onClick={() => runExternalAction(onSettings)}>AI settings</button>
+                <button className="reader-menu-item" onClick={() => runExternalAction(onExamples)}>Explore examples</button>
                 <button className="reader-menu-item" onClick={() => runExternalAction(toggleTheme)}>
                   {theme === 'dark' ? 'Light theme' : 'Dark theme'}
                 </button>

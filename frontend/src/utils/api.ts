@@ -129,6 +129,8 @@ export interface ApiFetchOptions extends Omit<RequestInit, 'credentials'> {
   skipAuthCheck?: boolean
   /** Internal: avoid recursive hydrate during status, import and export. */
   skipHydrate?: boolean
+  /** Recheck an upload's approved connection after async setup and hydration. */
+  assertLlmConnection?: () => void
   workspaceId?: string
 }
 
@@ -184,7 +186,7 @@ async function sendApiRequest(path: string, options: ApiFetchOptions, send: (url
   const requestedWorkspace = options.workspaceId ?? activeWorkspaceId()
   const requestedGeneration = requestedWorkspace ? workspaceGeneration(requestedWorkspace) : undefined
   if (typeof indexedDB !== 'undefined') await Promise.all([initializeStorage(), loadLlmSettings()])
-  const { json, skipAuthCheck = false, skipHydrate = false, workspaceId = requestedWorkspace || activeWorkspaceId(), headers, ...init } = options
+  const { json, skipAuthCheck = false, skipHydrate = false, workspaceId = requestedWorkspace || activeWorkspaceId(), headers, assertLlmConnection, ...init } = options
   const finalHeaders = new Headers(headers)
   if (workspaceId) finalHeaders.set('X-Workspace-Id', workspaceId)
   // Catalog requests use only the explicitly selected provider and its draft key.
@@ -205,6 +207,7 @@ async function sendApiRequest(path: string, options: ApiFetchOptions, send: (url
   const generation = requestedGeneration ?? workspaceGeneration(workspaceId)
   const assertCurrent = () => {
     if (init.signal?.aborted || workspaceGeneration(workspaceId) !== generation) throw new DOMException('Workspace changed', 'AbortError')
+    assertLlmConnection?.()
   }
   assertCurrent()
   const request = () => send(apiUrl(path), { ...init, headers: finalHeaders, credentials: 'include' })

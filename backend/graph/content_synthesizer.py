@@ -70,7 +70,7 @@ matters, and how it relates to the surrounding topics.
 For math, chemistry, or physics notation, use LaTeX syntax: inline as
 $x^2$, block as $$...$$. Use markdown for emphasis, lists, or code.
 
-Return ONLY a JSON array. Each element must have keys:
+Return one JSON object with an "items" array. Each item must have keys:
   "title"             : 3-10 word title of the concept card
   "content_type"      : one of: definition, theorem, technique, example, question, figure, other
   "summary"           : comprehensive 4-8 sentence explanation (LaTeX/markdown allowed)
@@ -87,7 +87,7 @@ Return ONLY a JSON array. Each element must have keys:
                         kinds: a 1-line description of what the illustration
                         would show. Leave "" if no illustration.
 
-Return [] if the chunk has no discrete teachable units.\
+Return {{"items":[]}} if the chunk has no discrete teachable units.\
 """
 
 
@@ -203,7 +203,7 @@ def content_proposals_from_entries(
             key_terms = _parse_key_terms(entry.get("key_terms"))
             parent_subtopic = str(entry.get("parent_subtopic", "")).strip()
         except (KeyError, TypeError, ValueError):
-            logger.debug(f"Skipping malformed content entry: {entry}")
+            logger.debug("Skipping malformed content entry.")
             continue
 
         proposals.append(

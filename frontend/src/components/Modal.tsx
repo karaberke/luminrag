@@ -22,7 +22,7 @@ export default function Modal({ labelledBy, children, onClose, className = '', a
   }, [])
   return <dialog ref={dialogRef} className={`workspace-dialog ${className}`}
     aria-labelledby={labelledBy} aria-modal="true" role={alert ? 'alertdialog' : undefined}
-    onCancel={event => { event.preventDefault(); onClose?.() }}>
+    onCancel={event => { event.preventDefault(); event.stopPropagation(); onClose?.() }}>
     {children}
   </dialog>
 }

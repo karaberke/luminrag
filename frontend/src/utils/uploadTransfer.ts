@@ -1,7 +1,7 @@
 import { activeWorkspaceId, readStagedOriginals, workspaceGeneration, type RawFileRecord } from '../storage/db'
 import { canTransfer, changeJournal, finishTransfer, type UploadJournal } from '../storage/uploadJournal'
 import { apiFetch, apiUploadPart, ApiError, errorMessage, readErrorDetail } from './api'
-import { getLlmSettings } from './settings'
+import { getLlmConnectionId, getLlmSettings, PROVIDER_DETAILS } from './settings'
 
 export const UPLOADS_PATH = '/api/ingest/uploads'
 export const DEFAULT_PART = 4 * 1024 * 1024
@@ -34,11 +34,19 @@ function waitForRetry(ms: number, signal: AbortSignal) {
   })
 }
 
+class ConnectionChanged extends Error {}
+
 function requireProvider(j: UploadJournal) {
   const current = getLlmSettings()
   const expected = j.provider
-  return current.provider === expected.provider && current.fastModel === expected.fastModel &&
-    current.smartModel === expected.smartModel && expected.usedKey === !!current.key
+  const name = PROVIDER_DETAILS[expected.provider].name
+  if (current.provider !== expected.provider || current.fastModel !== expected.fastModel ||
+      current.smartModel !== expected.smartModel || expected.usedKey !== !!current.key) {
+    throw new ConnectionChanged(`Restore your ${name} connection and original Fast and Smart models, then choose Resume to use that account.`)
+  }
+  if (expected.usedKey && (!expected.connectionId || expected.connectionId !== getLlmConnectionId())) {
+    throw new ConnectionChanged(`Your ${name} connection changed. Choose Resume to process these files with this tab’s account, or reconnect the original account first.`)
+  }
 }
 
 type TransferOptions = { workspaceId: string; signal: AbortSignal }
@@ -128,6 +136,7 @@ export async function sendTransfer(initial: UploadJournal, signal: AbortSignal, 
 
   while (!signal.aborted) {
     assertActive()
+    const previouslySubmitted = row.committing
     try {
       const status = await checkpoint(row, options, generation => save({ serverGeneration: generation }))
       if (status.job_id) {
@@ -143,18 +152,19 @@ export async function sendTransfer(initial: UploadJournal, signal: AbortSignal, 
       }
       // Write intent before submitting. After a lost receipt, a missing session
       // can never silently create another paid ingestion job.
-      const previouslySubmitted = row.committing
       await save({ phase: 'finalizing', committing: true, message: undefined })
-      if (!requireProvider(row)) {
-        await save({ phase: 'paused', committing: previouslySubmitted, needsProvider: true,
-          message: `Restore your ${row.provider.provider} connection and original Fast and Smart models, then resume to start processing.` })
-        return
-      }
-      const result = await (await checked(await apiFetch(`${url}/complete`, { ...options, method: 'POST' }))).json()
-      if (typeof result.job_id !== 'string' || !result.job_id) throw new Error('The server did not return an ingestion job identifier.')
+      const assertLlmConnection = () => requireProvider(row)
+      assertLlmConnection()
+      const response = await apiFetch(`${url}/complete`, { ...options, method: 'POST', assertLlmConnection })
+      const result = await (await checked(response)).json()
+      if (typeof result?.job_id !== 'string' || !result.job_id) throw new Error('The server did not return an ingestion job identifier.')
       return await finishTransfer(row, result.job_id)
     } catch (error) {
       if (signal.aborted || (error instanceof DOMException && error.name === 'AbortError')) return
+      if (error instanceof ConnectionChanged) {
+        await save({ phase: 'paused', committing: previouslySubmitted, needsProvider: true, message: error.message })
+        return
+      }
       const transient = error instanceof TypeError || error instanceof TransferError &&
         (error.status === 408 || error.status === 429 || error.status >= 500)
       if (transient && ++failures <= 5) {
@@ -163,7 +173,10 @@ export async function sendTransfer(initial: UploadJournal, signal: AbortSignal, 
         await waitForRetry(delay, signal)
         continue
       }
-      await save({ phase: 'error', message: errorMessage(error), needsProvider: error instanceof ApiError && [401, 403].includes(error.status) })
+      const message = error instanceof SyntaxError
+        ? 'The server returned an unreadable upload response. Choose Resume to check the upload status.'
+        : errorMessage(error)
+      await save({ phase: 'error', message, needsProvider: error instanceof ApiError && [401, 403].includes(error.status) })
       return
     }
   }

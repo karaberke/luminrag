@@ -2,7 +2,7 @@ import { liveQuery } from 'dexie'
 import { activeWorkspaceId, stageOriginals, withOriginalsLock, workspaceGeneration } from '../storage/db'
 import { canTransfer, changeJournal, forgetTransfer, readJournal, type UploadJournal, type UploadPhase } from '../storage/uploadJournal'
 import { apiFetch, errorMessage } from './api'
-import { getLlmSettings, loadLlmSettings } from './settings'
+import { getLlmConnectionId, getLlmSettings, loadLlmSettings } from './settings'
 import { DEFAULT_PART, sendTransfer, UPLOADS_PATH } from './uploadTransfer'
 
 export interface UploadProgress {
@@ -25,6 +25,7 @@ export async function startUpload(workspaceId: string, entries: { file: File; sl
   const visit = workspaceGeneration(workspaceId)
   await loadLlmSettings()
   const { provider, fastModel, smartModel, key } = getLlmSettings()
+  const connectionId = getLlmConnectionId()
   const id = crypto.randomUUID()
   await withOriginalsLock(workspaceId, async () => {
     if (activeWorkspaceId() !== workspaceId || workspaceGeneration(workspaceId) !== visit) throw new Error('The knowledge base changed. Select the files again.')
@@ -32,7 +33,7 @@ export async function startUpload(workspaceId: string, entries: { file: File; sl
       id,
       files: entries.map(({ file, slides }) => ({ name: file.name, size: file.size, type: file.type, slides })),
       offsets: entries.map(() => 0), chunkBytes: Number.isSafeInteger(chunkBytes) && chunkBytes > 0 ? Math.min(DEFAULT_PART, chunkBytes) : DEFAULT_PART,
-      phase: 'uploading', committing: false, provider: { provider, fastModel, smartModel, usedKey: !!key },
+      phase: 'uploading', committing: false, provider: { provider, fastModel, smartModel, usedKey: !!key, connectionId },
     })
   }, true)
 }
@@ -45,9 +46,15 @@ export async function pauseUpload(workspaceId: string, expectedId?: string) {
 }
 
 export async function resumeUpload(workspaceId: string, expectedId?: string) {
+  const connectionId = getLlmConnectionId()
   const row = await readJournal(workspaceId)
   if (row && (!expectedId || row.id === expectedId)) {
-    await changeJournal(workspaceId, row.id, j => canTransfer(j) ? undefined : { ...j, phase: 'uploading', message: undefined, needsProvider: false })
+    await changeJournal(workspaceId, row.id, j => {
+      if (canTransfer(j)) return
+      // Only a Resume after the connection prompt approves a different account.
+      const provider = j.needsProvider && j.provider.usedKey ? { ...j.provider, connectionId } : j.provider
+      return { ...j, provider, phase: 'uploading', message: undefined, needsProvider: false }
+    })
   }
 }
 

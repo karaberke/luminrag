@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel, Field
 
 from backend.graph._llm import resolve_synonym, safe_call_json
-from backend.graph.schema import TopicProposal
+from backend.graph.schema import TopicProposal, TopicScope
 
 if TYPE_CHECKING:
     from backend.retrieval.embedder import Embedder
@@ -28,8 +28,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-class _TopicPayload(TopicProposal):
+class _TopicPayload(BaseModel):
     name: str = Field(min_length=1)
+    scope: TopicScope
     summary: str
 
 
@@ -59,14 +60,14 @@ Be conservative — prefer fewer, more accurate topics over many vague ones.
 For math, chemistry, or physics notation, use LaTeX syntax: inline as
 $x^2$, block as $$...$$. Use markdown for emphasis, lists, or code.
 
-Return ONLY a JSON array. Each element must have keys:
+Return one JSON object with an "items" array. Each item must have keys:
   "name"     : short display name (1-6 words)
   "scope"    : "broad" | "narrow"
   "summary"  : one-sentence description of the Topic (LaTeX/markdown allowed)
 
-If no clear topic, return: []
+If no clear topic, return {{"items":[]}}.
 
-Example: [{{"name":"Graph Theory","scope":"broad","summary":"Mathematical study of graphs and their properties."}}]\
+Example: {{"items":[{{"name":"Graph Theory","scope":"broad","summary":"Mathematical study of graphs and their properties."}}]}}\
 """
 
 
@@ -102,7 +103,7 @@ def extract_topics(
         embedder:          Optional Embedder for synonym matching.
 
     Returns:
-        list[TopicProposal] — empty on LLM failure.
+        list[TopicProposal] — empty when the document has no clear topic.
     """
     cfg = config.get("topic_extractor", {})
     threshold = float(cfg.get("merge_threshold", 0.85))
@@ -122,7 +123,7 @@ def extract_topics(
                 scope = "broad"
             summary = str(entry.get("summary", "")).strip()
         except (KeyError, TypeError, ValueError):
-            logger.debug(f"Skipping malformed topic entry: {entry}")
+            logger.debug("Skipping malformed topic entry.")
             continue
 
         name = resolve_synonym(name, existing_names or [], embedder, threshold)

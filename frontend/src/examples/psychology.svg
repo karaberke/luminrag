@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 224" fill="none">
+  <defs>
+    <linearGradient id="sky" x2="1" y2=".6"><stop stop-color="#f8daa7"/><stop offset="1" stop-color="#efaf89"/></linearGradient>
+    <path id="profile" d="M174 224c15-28 28-41 24-69-2-15-30-35-30-77 0-49 42-76 96-76 58 0 89 42 88 87l21 32q3 7-10 8l-11 1-2 27q0 16-21 14l-28-3-4 56z"/>
+    <path id="spark" d="M0-20Q1-1 18 0Q1 1 0 20Q-1 1-18 0Q-1-1 0-20"/>
+  </defs>
+  <path fill="url(#sky)" d="M0 0h560v224H0z"/>
+  <circle cx="260" cy="95" r="153" fill="#fff0bd" opacity=".52"/>
+  <use href="#profile" x="56" fill="#db7554"/><use href="#profile" x="28" fill="#b34f3c"/><use href="#profile" fill="#643c49"/>
+  <g stroke="#fbd391" stroke-width="2.5" stroke-linecap="round">
+    <path d="M202 92a61 61 0 0 1 122 0c0 30-23 48-50 48s-47-18-47-44a38 38 0 0 1 76 0c0 26-43 31-48 5-3-14 11-21 20-14"/>
+    <path d="M210 172c66-10 31-28 9-42s-27-40-27-50M194 183c45 0 58-20 58-29" opacity=".56"/>
+  </g>
+  <use href="#spark" x="264" y="91" fill="#fff3ce"/><use href="#spark" x="463" y="67" fill="#fff3ce"/>
+  <use href="#spark" x="99" y="147" fill="#c46749"/><circle cx="76" cy="85" r="7" fill="#fff3ce"/><circle cx="480" cy="143" r="5" fill="#b8523c"/>
+</svg>

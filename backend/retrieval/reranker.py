@@ -22,6 +22,7 @@ import math
 import os
 import threading
 
+from backend.retrieval.named_pdf import named_pdf
 from backend.schemas import Chunk
 from backend.utils.models import pinned_model_path
 from backend.utils.query_intent import multi_document_source_limit
@@ -196,6 +197,10 @@ def rerank(
     source_limit = multi_document_source_limit(query)
     if source_limit:
         scored = _source_representatives_first(scored, source_limit)
+    elif paper := named_pdf(query, (c for c, _ in scored)):
+        # Within a named source, preserve model order for equal phrase coverage.
+        scored.sort(key=lambda item: paper.overlap(item[0].text) if item[0].source_id == paper.source_id else 0,
+                    reverse=True)
 
     scored = _cap(scored, max_sources)
 

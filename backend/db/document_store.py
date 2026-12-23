@@ -272,6 +272,22 @@ class DocumentStore:
             ).fetchall()
         return [_row_to_chunk(r) for r in rows]
 
+    def pdf_passage_texts(self, source_id: str) -> list[tuple[str, str]]:
+        """Bound supplemental phrase search to small PDFs, without loading asset metadata."""
+        remaining = 1_000_000
+        passages = []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT chunk_id, text FROM chunks WHERE source_id = ? AND modality = 'pdf' ORDER BY rowid",
+                (source_id,),
+            )
+            for chunk_id, text in rows:
+                remaining -= len(text)
+                if remaining < 0:
+                    return []
+                passages.append((chunk_id, text))
+        return passages
+
     def _clear_keywords(self) -> None:
         if self._presentation_keywords is not None:
             self._presentation_keywords.clear()
@@ -293,15 +309,23 @@ class DocumentStore:
             finally:
                 self._conn.execute("RELEASE slide_keyword_snapshot")
 
-    def presentation_filenames(self) -> dict[str, str]:
-        """One original name per presentation in this workspace."""
+    def source_filenames(self, modality: str | None = None) -> dict[str, str]:
+        """Read one original name per source without loading the document bodies."""
         with self._lock:
             rows = self._conn.execute(
                 "SELECT source_id, json_extract(metadata, '$.original_filename') AS filename "
-                "FROM chunks WHERE modality = 'office' GROUP BY source_id"
+                "FROM chunks WHERE (? IS NULL OR modality = ?) GROUP BY source_id", (modality, modality)
             ).fetchall()
-        return {row["source_id"]: row["filename"] for row in rows
-                if isinstance(row["filename"], str) and row["filename"].lower().endswith(".pptx")}
+        return {row["source_id"]: row["filename"] for row in rows if isinstance(row["filename"], str)}
+
+    def presentation_filenames(self) -> dict[str, str]:
+        return {sid: name for sid, name in self.source_filenames("office").items() if name.lower().endswith(".pptx")}
+
+    def pdf_chunk_ids(self, source_id: str) -> set[str]:
+        with self._lock:
+            return {row[0] for row in self._conn.execute(
+                "SELECT chunk_id FROM chunks WHERE source_id = ? AND modality = 'pdf'", (source_id,)
+            )}
 
     def chunks_on_slide(self, source_id: str, slide: int, limit: int) -> list[Chunk]:
         with self._lock:

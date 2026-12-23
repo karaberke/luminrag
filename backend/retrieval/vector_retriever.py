@@ -31,6 +31,7 @@ from backend.db.document_store import DocumentStore
 from backend.credentials import is_hosted
 from backend.native import top_k_rows
 from backend.retrieval.embedder import PINNED_EMBEDDING_MODELS, Embedder, query_embedding
+from backend.retrieval.named_pdf import NamedPDF, match_pdf_title
 from backend.retrieval.slide_context import use_slide_context
 from backend.schemas import Chunk, RetrievalResult
 from backend.utils.query_intent import is_figure_question, multi_document_source_limit
@@ -217,7 +218,8 @@ class VectorIndex:
         self._model_name = model_name
         self._presentation_rows = {}
 
-    def search(self, query: str, top_k: int = 5, *, query_vector: np.ndarray | None = None) -> list[tuple[str, float]]:
+    def search(self, query: str, top_k: int = 5, *, query_vector: np.ndarray | None = None,
+               allowed_ids: set[str] | None = None) -> list[tuple[str, float]]:
         if self._index is None:
             raise RuntimeError("Index has not been built or loaded.")
         k = min(top_k, len(self._chunk_ids))
@@ -229,7 +231,11 @@ class VectorIndex:
         if query_vector.shape != (self._index.shape[1],) or not np.isfinite(query_vector).all():
             raise ValueError("Invalid query embedding.")
         scores = self._index @ query_vector
-        positions = top_k_rows(scores, k)
+        if allowed_ids is None:
+            positions = top_k_rows(scores, k)
+        else:
+            rows = np.fromiter((i for i, cid in enumerate(self._chunk_ids) if cid in allowed_ids), dtype=np.intp)
+            positions = rows[top_k_rows(scores[rows], min(k, len(rows)))]
         return [(self._chunk_ids[i], float(scores[i])) for i in positions]
 
     def presentation_keyword_ids(self, store: DocumentStore, expression: str) -> list[str]:
@@ -301,6 +307,23 @@ def _located_slide(query: str, store: DocumentStore, top_k: int) -> list[Chunk] 
     return store.chunks_on_slide(sources[0], int(match[1]), top_k)
 
 
+def _include_named_pdf_match(paper: NamedPDF, chunks: list[Chunk], index: VectorIndex, store: DocumentStore) -> list[Chunk]:
+    """Reserve one slot for a stronger phrase match, such as an appendix after references."""
+    if len(paper.phrases) < 2:
+        return chunks
+    best = max((paper.overlap(c.text) for c in chunks if c.source_id == paper.source_id), default=0)
+    if best == len(paper.phrases):
+        return chunks
+    indexed = set(index.chunk_ids)
+    match = None
+    for chunk_id, text in store.pdf_passage_texts(paper.source_id):
+        if chunk_id in indexed and (score := paper.overlap(text)) > max(1, best):
+            match, best = chunk_id, score
+    if match and (chunk := store.get_chunk(match)) and chunk.source_id == paper.source_id:
+        return [*chunks[:-1], chunk]
+    return chunks
+
+
 def retrieve_dense(
     query: str,
     index: VectorIndex,
@@ -333,9 +356,13 @@ def retrieve_dense(
         terms = _presentation_terms(query, include_figures=figure_keywords) if use_keywords else ""
         keywords = index.presentation_keyword_ids(store, terms) if terms else []
         limit = _KEYWORD_CANDIDATES if keywords or slide_search else top_k
-        hits = index.search(query, limit) if query_vector is None else index.search(query, limit, query_vector=query_vector)
+        paper = match_pdf_title(query, store.source_filenames())
+        if paper:
+            hits = index.search(query, top_k, query_vector=query_vector, allowed_ids=store.pdf_chunk_ids(paper.source_id))
+        else:
+            hits = index.search(query, limit) if query_vector is None else index.search(query, limit, query_vector=query_vector)
         ids = [cid for cid, _ in hits]
-        if keywords:
+        if keywords and not paper:
             ids = _fuse_rankings(ids, keywords, limit if slide_search else top_k)
         chunks = store.get_chunks_by_ids(ids)
         if len(chunks) != len(ids):
@@ -346,6 +373,8 @@ def retrieve_dense(
             chunks = chunks[:top_k]
         elif facets and len(chunks) == _KEYWORD_CANDIDATES:
             chunks = index.add_complementary_slides(query, store, chunks)
+        if paper and top_k > 0:
+            chunks = _include_named_pdf_match(paper, chunks, index, store)
 
     chunks = [chunk.model_copy(update={"metadata": {**chunk.metadata, "retrieval_source": "dense", "dense_rank": rank}})
               for rank, chunk in enumerate(chunks, 1)]

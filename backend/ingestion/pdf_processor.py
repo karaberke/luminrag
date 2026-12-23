@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 _SUPPORTED_EXTENSIONS = {".pdf"}
 _MIN_IMAGE_DIM = 50  # px — skip hairlines and decorative rule images
+_MAX_SECTION_TITLE_CHARS = 2048  # longer blocks belong in the splittable passage text
 
 
 def _extract_lines(doc: fitz.Document) -> list[dict]:
@@ -36,7 +37,9 @@ def _extract_lines(doc: fitz.Document) -> list[dict]:
     for page_num, page in enumerate(doc, start=1):
         # Dictionary extraction otherwise decodes embedded images even though
         # this pass only needs text. Assets have a separately bounded pass.
-        page_dict = page.get_text("dict", flags=fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES)
+        text_page = page.get_textpage(flags=fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES)
+        page_dict = text_page.extractDICT()
+        page_start = len(lines)
         for block in page_dict.get("blocks", []):
             if block.get("type") != 0:   # type 0 = text block
                 continue
@@ -53,6 +56,24 @@ def _extract_lines(doc: fitz.Document) -> list[dict]:
                     {"text": text, "max_font_size": max_size, "page_number": page_num}
                 )
 
+        # MuPDF's span dictionaries can omit a combining mark, e.g. a tilde in a
+        # chart label. Use plain text from the same layout only when lines align.
+        plain = [s.strip() for s in text_page.extractText().split("\n") if s.strip()]
+        if len(plain) == len(lines) - page_start:
+            for i, text in enumerate(plain, page_start):
+                styled = lines[i]["text"]
+                if text == styled:
+                    continue
+                glyphs, original = "".join(text.split()), "".join(styled.split())
+                # Never replace or reorder existing characters if the two layouts disagree.
+                remaining = iter(glyphs)
+                if len(glyphs) <= len(original) or not all(char in remaining for char in original):
+                    continue
+                text_chars += len(text) - len(styled)
+                if text_chars > MAX_DOCUMENT_TEXT_CHARS:
+                    raise ValueError("Extracted document text exceeds the processing limit.")
+                lines[i]["text"] = text
+
     return lines
 
 
@@ -66,33 +87,46 @@ def _group_into_sections(lines: list[dict], min_heading_size: float) -> list[dic
         {title: str|None, text: str, page_start: int, page_end: int}
     """
     sections: list[dict] = []
-    current_title: str | None = None
+    headings: list[dict] = []
     current_lines: list[dict] = []
 
     def _flush() -> None:
-        if not current_lines:
+        if not current_lines and not headings:
             return
+        body = current_lines
+        title = None
+        if headings:
+            # A heading repeated as metadata on every split must stay bounded.
+            # A final heading with no body is itself a searchable passage.
+            length = sum(len(line["text"]) + 1 for line in headings) - 1
+            if current_lines and length <= _MAX_SECTION_TITLE_CHARS:
+                title = " ".join(line["text"] for line in headings)
+            else:
+                body = headings + current_lines
         offset = 0
         spans = []
-        for line in current_lines:
+        for line in body:
             end = offset + len(line["text"])
             spans.append((offset, end, line["page_number"]))
             offset = end + 1  # the joining newline
         sections.append(
             {
-                "title": current_title,
-                "text": "\n".join(ln["text"] for ln in current_lines),
-                "page_start": current_lines[0]["page_number"],
-                "page_end": current_lines[-1]["page_number"],
+                "title": title,
+                "title_page": headings[0]["page_number"] if title else None,
+                "text": "\n".join(ln["text"] for ln in body),
+                "page_start": body[0]["page_number"],
+                "page_end": body[-1]["page_number"],
                 "_page_spans": spans,
             }
         )
 
     for line in lines:
         if line["max_font_size"] >= min_heading_size:
-            _flush()
-            current_title = line["text"]
-            current_lines = []
+            if current_lines or (headings and headings[-1]["page_number"] != line["page_number"]):
+                _flush()
+                current_lines = []
+                headings = []
+            headings.append(line)
         else:
             current_lines.append(line)
 
@@ -173,6 +207,8 @@ def _build_chunks(
             "section_title": section["title"],
             "char_count": len(text),
         }
+        if section.get("title_page") is not None:
+            metadata["section_title_page"] = section["title_page"]
         leading = len(section["text"]) - len(section["text"].lstrip())
         spans = section.get("_page_spans", [])
         if spans:

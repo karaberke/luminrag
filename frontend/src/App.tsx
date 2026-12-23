@@ -10,6 +10,7 @@ import Modal from './components/Modal'
 import AccessGate from './components/AccessGate'
 import SettingsModal from './components/SettingsModal'
 import WorkspaceToolbar from './components/WorkspaceToolbar'
+import { ExampleBrowser, ExampleGallery, type ExampleSelection } from './examples/ExampleBrowser'
 import { useWorkspaceSession } from './hooks/useWorkspaceSession'
 import {
   ApiError,
@@ -69,6 +70,7 @@ export default function App() {
   const [uploadFeatures, setUploadFeatures] = useState<UploadCapabilities>({})
   const [recoveredWorkspace, setRecoveredWorkspace] = useState<string | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [example, setExample] = useState<ExampleSelection | null>(null)
   const [activeSource, setActiveSource] = useState<EvidenceChunk | null>(null)
   const [providerReady, setProviderReady] = useState(false)
   const [storageError, setStorageError] = useState<string | null>(null)
@@ -682,6 +684,7 @@ export default function App() {
       <h1>Connect your AI provider</h1>
       <p>Your key stays in this tab. Connect to ask questions about your materials.</p>
       <button className="primary-action" onClick={() => setSettingsOpen(true)}>Connect AI</button>
+      <ExampleGallery onSelect={setExample} />
     </>
     if (!isReady || (isGraphLoading && !populated)) {
       return <p role="status">{workspace.error ? 'Knowledge base unavailable.' : 'Opening your knowledge base…'}</p>
@@ -690,6 +693,7 @@ export default function App() {
       <h1>Start your knowledge base</h1>
       <p>Add your notes, slides or readings. Ask a question and follow the citations back to the original passages.</p>
       <button className="primary-action" onClick={() => setUploadOpen(true)}>Add your first materials</button>
+      <ExampleGallery onSelect={setExample} />
     </>
     return <>
       <h1>Ask about your materials</h1>
@@ -716,6 +720,7 @@ export default function App() {
           readingSize={readingSize}
           onReadingSizeChange={setReadingSize}
           onSettings={() => setSettingsOpen(true)}
+          onExamples={() => setExample('gallery')}
           onAddMaterials={() => needsProvider ? setSettingsOpen(true) : setUploadOpen(true)}
           onToggleGraph={() => graphOpen ? closeGraph() : openGraph('full')}
           graphOpen={graphOpen}
@@ -779,7 +784,9 @@ export default function App() {
       </Modal>}
       {wakingUp && <div className="connection-screen" role="status">
         <BrandMark size="medium" /><h2>Waking up the server…</h2><p>The first connection can take up to a minute.</p>
+        <button className="secondary-action" onClick={() => setExample('gallery')}>Explore examples</button>
       </div>}
+      {example && <ExampleBrowser selection={example} onSelect={setExample} onClose={() => setExample(null)} />}
     </div>
   )
 }

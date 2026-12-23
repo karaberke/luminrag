@@ -78,7 +78,7 @@ def parse_json_list(response: str) -> list[dict]:
     try:
         value = parse_json(response)
     except json.JSONDecodeError:
-        logger.debug(f"Failed to parse LLM JSON: {response[:200]!r}")
+        logger.debug("Failed to parse LLM JSON.")
         return []
 
     if isinstance(value, list):
@@ -95,12 +95,12 @@ def parse_json_list(response: str) -> list[dict]:
 
 def safe_call_json(prompt: str, cfg: dict, *, max_tokens: int | None = None,
                    response_model: type[BaseModel] | None = None) -> list[dict]:
-    """Validated list extraction; legacy callers can still parse raw text."""
+    """Preserve errors from typed extraction. Legacy text parsing is best effort."""
+    options = cfg if max_tokens is None else {**cfg, "max_tokens": max_tokens}
+    if response_model is not None:
+        result = structured(prompt, options, response_model)
+        return result.model_dump(mode="json")["items"]
     try:
-        options = cfg if max_tokens is None else {**cfg, "max_tokens": max_tokens}
-        if response_model is not None:
-            result = structured(prompt + "\nReturn an object with an items array.", options, response_model)
-            return result.model_dump(mode="json")["items"]
         return parse_json_list(call_llm(prompt, options))
     except Exception as exc:
         logger.warning("LLM extraction failed (%s)", type(exc).__name__)
@@ -129,5 +129,5 @@ def resolve_synonym(
         if float(sims[best_idx]) >= threshold:
             return existing[best_idx]
     except Exception as exc:
-        logger.debug(f"Embedding-based synonym lookup failed: {exc}")
+        logger.debug("Embedding-based synonym lookup failed (%s)", type(exc).__name__)
     return proposed

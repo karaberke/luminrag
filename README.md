@@ -44,6 +44,10 @@ license: agpl-3.0
 
 [Open LuminRAG](https://luminrag.karaberke.com/) or follow the [local setup instructions](docs/getting-started.md) to run your own copy.
 
+To try LuminRAG without a key, open **Explore examples** and choose a notebook on Transformers, memory or stellar collisions. Select a topic on the map, open a numbered citation to read the supporting summary, or follow its link to the original paper. The questions and answers are prepared in advance.
+
+To work with your own files, follow these steps.
+
 1. Select **Connect AI**. Choose **Connect with OpenRouter** or enter a key for OpenRouter, OpenAI, Anthropic, or Ollama Cloud. Your provider receives relevant source material and may charge for usage.
 2. Choose a PDF with selectable text, click **Upload & Ingest**, and wait for **Materials ready to ask about**.
 3. Ask a question your notes can answer. For example, if you uploaded lecture 4 on linear regression, try “What assumptions does lecture 4 make about the errors?”

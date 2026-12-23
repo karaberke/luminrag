@@ -12,6 +12,9 @@ export const PROVIDER_DETAILS: Record<LlmProvider, { name: string; modelsUrl: st
 }
 export const MODEL_DEFAULTS = modelDefaults satisfies Record<LlmProvider, Pick<LlmSettings, 'fastModel' | 'smartModel'>>
 let current: LlmSettings = { provider: 'openrouter', key: '', ...MODEL_DEFAULTS.openrouter }
+// A journal can recognize this tab's connection without storing key material.
+let connectionId: string | undefined
+export function getLlmConnectionId(): string | undefined { return connectionId }
 let loaded: Promise<void> | undefined
 function modelPreferences(value: unknown): Omit<LlmSettings, 'key'> {
   const saved = value && typeof value === 'object' ? value as Record<string, unknown> : {}
@@ -42,7 +45,12 @@ export async function saveLlmSettings(settings: LlmSettings): Promise<void> {
   await loadLlmSettings()
   const preferences = modelPreferences(settings)
   await db.settings.put({ id: 'llm', value: preferences })
-  current = { ...preferences, key: typeof settings.key === 'string' ? settings.key : '' }
+  const key = typeof settings.key === 'string' ? settings.key : ''
+  if (key !== current.key || preferences.provider !== current.provider ||
+      preferences.fastModel !== current.fastModel || preferences.smartModel !== current.smartModel) {
+    connectionId = key ? crypto.randomUUID() : undefined
+  }
+  current = { ...preferences, key }
   window.dispatchEvent(new Event('lumin-settings-changed'))
 }
 export function llmHeaders(): Record<string, string> {
