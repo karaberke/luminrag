@@ -8,8 +8,8 @@ interface Props { onClose: () => void; hosted?: boolean; required?: boolean }
 
 const PROVIDERS: LlmProvider[] = ['openrouter', 'openai', 'anthropic', 'ollama_cloud', 'ollama']
 
-function catalogRequest(provider: LlmProvider, key: string) {
-  return { provider, key: catalogNeedsKey(provider) ? key.trim() : '' }
+function catalogRequest(provider: LlmProvider, key: string, refresh = false) {
+  return { provider, key: catalogNeedsKey(provider) ? key.trim() : '', refresh }
 }
 
 function modelLabel(model: ModelOption) {
@@ -37,7 +37,7 @@ export default function SettingsModal({ onClose, hosted = true, required = false
   useEffect(() => {
     if (!customize || !canLoad) return
     const controller = new AbortController()
-    providerModels(request.provider, request.key, controller.signal).then(
+    providerModels(request.provider, request.key, controller.signal, request.refresh).then(
       models => { if (!controller.signal.aborted) setCatalog({ request, models }) },
       cause => {
         if (controller.signal.aborted) return
@@ -62,7 +62,8 @@ export default function SettingsModal({ onClose, hosted = true, required = false
   const currentCatalog = catalog?.request === request ? catalog : undefined
   const liveModels = currentCatalog?.models
   const presets = useMemo(() => presetModels(settings.provider), [settings.provider])
-  const options = liveModels ?? presets
+  const emptyCatalog = liveModels?.length === 0 && settings.provider !== 'ollama'
+  const options = liveModels && !emptyCatalog ? liveModels : presets
   const matchingModels = useMemo(() => {
     const query = modelSearch.trim().toLowerCase()
     return query ? options.filter((model) => `${model.name} ${model.id}`.toLowerCase().includes(query)) : options
@@ -91,13 +92,18 @@ export default function SettingsModal({ onClose, hosted = true, required = false
 
   const provider = PROVIDER_DETAILS[settings.provider]
   let catalogDescription = 'Loading the catalog. Presets are available.'
-  if (!canLoad) catalogDescription = 'Use a preset or enter your API key to load available models.'
+  if (!canLoad) catalogDescription = settings.key.trim()
+    ? 'Select Load models to check this key.'
+    : 'Use a preset or enter your API key to load available models.'
   else if (currentCatalog?.error) catalogDescription = currentCatalog.error
+  else if (emptyCatalog) catalogDescription = 'No compatible models returned. Showing presets. Check access with your provider.'
   else if (liveModels) {
     const noun = liveModels.length === 1 ? 'model' : 'models'
     catalogDescription = settings.provider === 'ollama'
       ? `${liveModels.length} installed chat ${noun} on this Ollama server.`
-      : `${liveModels.length} text ${noun} in the live catalog.`
+      : needsKey
+        ? `${liveModels.length} text ${noun} for this API key.`
+        : `${liveModels.length} text ${noun} in the public catalog.`
   }
   return <Modal onClose={onClose} labelledBy="settings-title" className="settings-dialog">
     <header className="dialog-header">
@@ -126,15 +132,21 @@ export default function SettingsModal({ onClose, hosted = true, required = false
       </>}
       {settings.provider === 'openai' && <p>API usage is billed separately from ChatGPT. <a href="https://platform.openai.com/api-keys" target="_blank" rel="noreferrer">Get an OpenAI key</a></p>}
       {settings.provider === 'ollama_cloud' && <p>Ollama Cloud uses your account allowance. <a href="https://ollama.com/settings/keys" target="_blank" rel="noreferrer">Get a key</a> · <a href="https://docs.ollama.com/cloud" target="_blank" rel="noreferrer">Setup guide</a></p>}
-      <details className="model-settings" onToggle={event => setCustomize(event.currentTarget.open)}>
+      <details className="model-settings" onToggle={event => {
+        const open = event.currentTarget.open
+        setCustomize(open)
+        if (open) setRequest(catalogRequest(settings.provider, settings.key))
+      }}>
         <summary>Customize models</summary>
         {customize && <div className="model-fields">
           <label>Search models<input type="search" placeholder="Name or model ID" value={modelSearch} onChange={event => setModelSearch(event.target.value)} /></label>
           <p role="status">{catalogDescription}
             {matchingModels.length > 80 && ' Showing the first 80 matches.'}</p>
-          {(!canLoad || currentCatalog?.error) && <button type="button" className="secondary-action"
-            disabled={needsKey && (!secure || !settings.key.trim())}
-            onClick={() => setRequest(catalogRequest(settings.provider, settings.key))}>Load models</button>}
+          <button type="button" className="secondary-action"
+            disabled={(canLoad && !currentCatalog) || (needsKey && (!secure || !settings.key.trim()))}
+            onClick={() => setRequest(catalogRequest(settings.provider, settings.key, Boolean(liveModels)))}>
+            {liveModels ? 'Refresh models' : 'Load models'}
+          </button>
           {(['fastModel', 'smartModel'] as const).map(field => {
             const name = field === 'fastModel' ? 'Fast' : 'Smart'
             return <fieldset key={field}>
@@ -145,6 +157,8 @@ export default function SettingsModal({ onClose, hosted = true, required = false
                 {shownModels.map(model => <option key={model.id} value={model.id}>{modelLabel(model)}</option>)}
               </select>
               <input id={`lumin-${field}`} aria-label={`${name} model ID`} value={settings[field]} onChange={event => setSettings({ ...settings, [field]: event.target.value })} spellCheck={false} />
+              {liveModels?.length && settings[field].trim() && !liveModels.some(model => model.id === settings[field].trim())
+                ? <p>This ID isn’t in the current list. Check access or choose a listed model.</p> : null}
             </fieldset>
           })}
           {lacksVision && <p>This fast model does not accept images. Choose a vision model to caption diagrams and image uploads.</p>}

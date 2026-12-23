@@ -16,22 +16,24 @@ const MODEL_PRESETS: Record<LlmProvider, ModelOption[]> = {
   openrouter: [
     option('anthropic/claude-haiku-5.5', 'Claude Haiku 5.5', true),
     option('anthropic/claude-sonnet-5.5', 'Claude Sonnet 5.5', true),
-    option('anthropic/claude-opus-5.5', 'Claude Opus 5.5', true),
+    option('anthropic/claude-sonnet-5.6', 'Claude Sonnet 5.6', true),
+    option('anthropic/claude-opus-5.6', 'Claude Opus 5.6', true),
     option('anthropic/claude-fable-5.2', 'Claude Fable 5.2', true),
     option('openai/gpt-6-luna', 'GPT-6 Luna', true),
     option('openai/gpt-6.2-sol', 'GPT-6.2 Sol', true),
-    option('openai/gpt-6.2-astra', 'GPT-6.2 Astra', true),
+    option('openai/gpt-6.3-astra', 'GPT-6.3 Astra', true),
     option('deepseek/deepseek-v4.1-flash-1017', 'DeepSeek V4.1 Flash 1017', true),
   ],
   openai: [
     option('gpt-6-luna', 'GPT-6 Luna', true),
     option('gpt-6.2-sol', 'GPT-6.2 Sol', true),
-    option('gpt-6.2-astra', 'GPT-6.2 Astra', true),
+    option('gpt-6.3-astra', 'GPT-6.3 Astra', true),
   ],
   anthropic: [
     option('claude-haiku-5-5', 'Claude Haiku 5.5', true),
     option('claude-sonnet-5-5', 'Claude Sonnet 5.5', true),
-    option('claude-opus-5-5', 'Claude Opus 5.5', true),
+    option('claude-sonnet-5-6', 'Claude Sonnet 5.6', true),
+    option('claude-opus-5-6', 'Claude Opus 5.6', true),
     option('claude-fable-5-2', 'Claude Fable 5.2', true),
   ],
   ollama_cloud: [
@@ -64,12 +66,16 @@ function stringList(value: unknown): string[] | undefined {
 let catalog: Promise<ModelOption[]> | undefined
 let catalogExpiresAt = 0
 /** Share the public catalog across dialog openings; no provider key is sent. */
-function openRouterModels(): Promise<ModelOption[]> {
-  if (catalog && Date.now() < catalogExpiresAt) return catalog
+function openRouterModels(refresh = false): Promise<ModelOption[]> {
+  if (!refresh && catalog && Date.now() < catalogExpiresAt) return catalog
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), 10_000)
   catalogExpiresAt = Date.now() + 5 * 60_000
-  catalog = fetch('https://openrouter.ai/api/v1/models', { signal: controller.signal, credentials: 'omit' })
+  const pending = fetch('https://openrouter.ai/api/v1/models', {
+    signal: controller.signal,
+    credentials: 'omit',
+    cache: refresh ? 'no-store' : 'default',
+  })
     .then(async (response) => {
       if (!response.ok) throw new Error('Model catalog unavailable')
       const result: unknown = await response.json()
@@ -87,15 +93,22 @@ function openRouterModels(): Promise<ModelOption[]> {
       }
       if (!models.size) throw new Error('Empty model catalog')
       return [...models.values()]
-    }).catch((error: unknown) => { catalog = undefined; throw error })
+    }).catch((error: unknown) => {
+      if (catalog === pending) {
+        catalog = undefined
+        catalogExpiresAt = 0
+      }
+      throw error
+    })
     .finally(() => clearTimeout(timeout))
-  return catalog
+  catalog = pending
+  return pending
 }
 
-export async function providerModels(provider: LlmProvider, key: string, signal: AbortSignal): Promise<ModelOption[]> {
+export async function providerModels(provider: LlmProvider, key: string, signal: AbortSignal, refresh = false): Promise<ModelOption[]> {
   let models: ModelOption[]
   if (provider === 'openrouter') {
-    models = await openRouterModels()
+    models = await openRouterModels(refresh)
   } else {
     const headers: Record<string, string> = { 'X-LLM-Provider': provider }
     if (catalogNeedsKey(provider)) headers['X-LLM-Key'] = key

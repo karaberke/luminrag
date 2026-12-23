@@ -11,6 +11,7 @@ import json
 import logging
 import mimetypes
 import os
+import re
 from pathlib import Path
 from typing import TypeVar
 
@@ -29,6 +30,7 @@ _KEY_ENV = {"anthropic": "ANTHROPIC_API_KEY", "openrouter": "OPENROUTER_API_KEY"
 # These model families reject forced tool choice. Native schema output avoids
 # that incompatibility without another provider request or model lookup.
 _NATIVE_ANTHROPIC = (
+    "claude-opus-5-6", "claude-sonnet-5-6",
     "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
     "claude-fable-5-1", "claude-mythos-5-1", "claude-fable-5-2", "claude-mythos-5-2",
 )
@@ -36,7 +38,7 @@ _NATIVE_ANTHROPIC = (
 # effort so short extraction and caption requests have room for the answer.
 _OPENAI_EFFORT = {
     "gpt-6-luna": "none", "gpt-6.1-terra": "none",
-    "gpt-6.2-sol": "low", "gpt-6.2-astra": "low",
+    "gpt-6.2-sol": "low", "gpt-6.2-astra": "low", "gpt-6.3-astra": "low",
 }
 _MODEL_EFFORT = {
     "openai": _OPENAI_EFFORT,
@@ -44,6 +46,7 @@ _MODEL_EFFORT = {
         **{f"openai/{model}": effort for model, effort in _OPENAI_EFFORT.items()},
         "anthropic/claude-haiku-5.5": "none", "anthropic/claude-sonnet-5.5": "low",
         "anthropic/claude-opus-5.5": "low", "anthropic/claude-fable-5.2": "low",
+        "anthropic/claude-opus-5.6": "low", "anthropic/claude-sonnet-5.6": "low",
         "deepseek/deepseek-v4.1-flash": "none", "deepseek/deepseek-v4.1-flash-1017": "none",
     },
     "ollama": {"gemma4:e2b": "none", "gemma4:e4b": "none"},
@@ -137,6 +140,9 @@ def _anthropic_options(model: str) -> dict:
 
 def _completion_options(provider: str, model: str, tokens: int) -> dict:
     options = {"max_completion_tokens": tokens, "store": False} if provider == "openai" else {"max_tokens": tokens}
+    # Keep the selected snapshot on the request, using its family only for effort.
+    if provider in {"openai", "openrouter"}:
+        model = re.sub(r"-(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{8})$", "", model)
     effort = "none" if provider == "ollama_cloud" else _MODEL_EFFORT.get(provider, {}).get(model)
     if effort:
         options["reasoning_effort"] = effort
@@ -210,6 +216,8 @@ def _completion_text(response, provider: str, *, tools: bool = False) -> str:
         text = choice.message.content
     if stop_reason in {"max_tokens", "length"}:
         raise LLMError(_TOKEN_LIMIT)
+    if stop_reason == "schema_enforcement_failed":
+        raise LLMError("The model could not produce the required structured output. Please retry or choose a different model.")
     if refusal:
         raise LLMError(_REFUSAL)
     if tools and has_tool and stop_reason in {"tool_use", "tool_calls", "stop", "end_turn"}:
