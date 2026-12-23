@@ -141,7 +141,8 @@ export default function SettingsModal({ onClose, hosted = true, required = false
         {customize && <div className="model-fields">
           <label>Search models<input type="search" placeholder="Name or model ID" value={modelSearch} onChange={event => setModelSearch(event.target.value)} /></label>
           <p role="status">{catalogDescription}
-            {matchingModels.length > 80 && ' Showing the first 80 matches.'}</p>
+            {matchingModels.length > 80 && ' Showing the first 80 matches.'}
+            {modelSearch.trim() && !matchingModels.length && ' No matching models.'}</p>
           <button type="button" className="secondary-action"
             disabled={(canLoad && !currentCatalog) || (needsKey && (!secure || !settings.key.trim()))}
             onClick={() => setRequest(catalogRequest(settings.provider, settings.key, Boolean(liveModels)))}>
@@ -149,15 +150,19 @@ export default function SettingsModal({ onClose, hosted = true, required = false
           </button>
           {(['fastModel', 'smartModel'] as const).map(field => {
             const name = field === 'fastModel' ? 'Fast' : 'Smart'
+            const id = settings[field].trim()
+            const selected = options.find(model => model.id === id)
+            const visible = selected && shownModels.includes(selected)
             return <fieldset key={field}>
               <legend>{name} model</legend>
               <p>{field === 'fastModel' ? 'Extraction, routing and verification' : 'Answers and explanations'}</p>
-              <select aria-label={`Choose ${name.toLowerCase()} model`} value="" onChange={event => { if (event.target.value) setSettings({ ...settings, [field]: event.target.value }) }}>
-                <option value="">Choose from {matchingModels.length} models…</option>
+              <select aria-label={`Choose ${name.toLowerCase()} model`} value={visible ? id : ''}
+                disabled={!shownModels.length} onChange={event => setSettings({ ...settings, [field]: event.target.value })}>
+                <option value="" disabled>{selected && !visible ? modelLabel(selected) : 'Choose a model…'}</option>
                 {shownModels.map(model => <option key={model.id} value={model.id}>{modelLabel(model)}</option>)}
               </select>
               <input id={`lumin-${field}`} aria-label={`${name} model ID`} value={settings[field]} onChange={event => setSettings({ ...settings, [field]: event.target.value })} spellCheck={false} />
-              {liveModels?.length && settings[field].trim() && !liveModels.some(model => model.id === settings[field].trim())
+              {liveModels?.length && id && !selected
                 ? <p>This ID isn’t in the current list. Check access or choose a listed model.</p> : null}
             </fieldset>
           })}
