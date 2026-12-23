@@ -14,8 +14,8 @@ license: agpl-3.0
 
 <h1 align="center">LuminRAG</h1>
 
-<p align="center"><strong>Turn your learning material into answers you can trace.</strong></p>
-<p align="center">Source-grounded questions. An editable concept graph. Your own AI provider.</p>
+<p align="center">Ask questions about your course materials and open the page or slide behind each citation.<br>
+<a href="https://luminrag.karaberke.com/"><strong>Try LuminRAG</strong></a></p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-66834d" alt="License: AGPL-3.0" /></a>
@@ -25,26 +25,34 @@ license: agpl-3.0
 </p>
 
 <p align="center">
-  <a href="#quick-start">Quick start</a> ·
-  <a href="docs/usage.md">User guide</a> ·
-  <a href="docs/deployment.md">Deploy</a> ·
-  <a href="code_logic.md">Architecture</a> ·
-  <a href="CONTRIBUTING.md">Contribute</a>
+  <a href="#motivation">Motivation</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#usage">Usage</a> ·
+  <a href="#contributing">Contributing</a> ·
+  <a href="#documentation">Documentation</a>
 </p>
 
-LuminRAG is an educational question-answering app that connects your documents through a **Topic → Subtopic → Content** knowledge graph. Ask a question, inspect the supporting passages, and explore the concepts used to answer it. Dense retrieval, graph retrieval and Self-RAG verification make the evidence visible as you learn.
+## Motivation
 
-## What you can do
+“Which slide actually says that?” is the question I wanted LuminRAG to answer. A study tool is much more useful to me if I can check a claim without hunting through a week’s worth of lecture notes. Clicking a citation opens the original page, slide, or passage alongside the answer.
 
-| Capability | How it helps |
-| --- | --- |
-| **Ask with evidence** | Open numbered citations at the supporting PDF page, slide or extracted passage. |
-| **Explore connected concepts** | Follow highlighted graph paths and inspect source-backed connections. |
-| **Build your own notes** | Edit concepts, add Markdown and LaTeX notes, create `[[wikilinks]]`, merge duplicates, and undo changes. |
-| **Choose your retrieval** | Use dense, graph or hybrid retrieval; choose Fast or Thorough reasoning. |
-| **Bring your material** | Import PDFs, images, Office files, HTML, EPUB, Markdown and text. Self-hosted audio/video is optional. |
-| **Keep portable knowledge bases** | Store files, graphs and chats in your browser; export `.lumin` backups to move between devices. |
-| **Choose your AI provider** | Connect OpenAI, OpenRouter, Anthropic or Ollama Cloud with your own key. Search live model lists or enter an exact model ID. Private self-hosting can also list the models installed on your Ollama server. |
+## Quick Start
+
+[Open LuminRAG](https://luminrag.karaberke.com/) or follow the [local setup instructions](docs/getting-started.md) to run your own copy.
+
+1. Select **Connect AI**. Choose **Connect with OpenRouter** or enter a key for OpenRouter, OpenAI, Anthropic, or Ollama Cloud. Your provider receives relevant source material and may charge for usage.
+2. Choose a PDF with selectable text, click **Upload & Ingest**, and wait for **Materials ready to ask about**.
+3. Ask a question your notes can answer. For example, if you uploaded lecture 4 on linear regression, try “What assumptions does lecture 4 make about the errors?”
+4. Click a numbered citation. The PDF should open to the supporting page with the relevant text highlighted.
+
+## Usage
+
+- **Check an answer.** The default **Fast** mode skips the extra verification pass. **Thorough** checks the answer against the retrieved passages and withholds it if the check finds unsupported claims. Read the cited text yourself, especially when a quote matters.
+- **Choose how to search.** Open **Options → Routing** to change the default, **Auto**. **Dense** finds passages similar in meaning to your question. **Graph** follows links between concepts. **Hybrid** uses both.
+- **Explore the graph.** Follow a highlighted path from a topic to its supporting material. Turn on editing to connect concepts, merge duplicates, or add notes with Markdown, LaTeX, and `[[wikilinks]]`. You can undo and redo edits.
+- **Move your work.** Export a `.lumin` backup before switching devices or clearing browser data. The backup includes your files, graph, and chats. You’ll reconnect your provider after importing it.
+
+The [user guide](docs/usage.md) covers supported formats, resuming uploads, and restoring backups. You can import PDFs, images, Office files, HTML, EPUB, Markdown, and plain text.
 
 ## How it works
 
@@ -64,31 +72,6 @@ flowchart LR
 
 The frontend uses React, TypeScript, Sigma and IndexedDB. The Python service uses FastAPI, FastEmbed, NumPy and NetworkX. See the [architecture](code_logic.md) and [API reference](docs/reference.md) for details.
 
-## Quick start
-
-For a public Docker deployment, copy `.env.example` to `.env`, set your hostname
-and the token of a dedicated Cloudflare Tunnel, then run
-`docker compose up -d --build --wait --wait-timeout 300`.
-The [deployment guide](docs/deployment.md) covers the one-time dashboard route.
-Docker supplies Python and Node; host installations are not required.
-
-Requires **Python 3.12+**, **Node.js 22+** and **pnpm 10**. Run from the repository root in PowerShell:
-
-```powershell
-git clone https://github.com/karaberke/luminrag.git
-cd luminrag
-python -m venv .venv
-.venv/Scripts/python.exe -m pip --isolated install --index-url https://pypi.org/simple --require-hashes --only-binary=:all: -r requirements-bootstrap.lock
-.venv/Scripts/python.exe -m pip --isolated install --index-url https://pypi.org/simple --require-hashes --only-binary=:all: -r requirements-hosted.lock
-.venv/Scripts/python.exe -m pip check
-pnpm --dir frontend install --frozen-lockfile
-.\scripts\run_local.ps1
-```
-
-Open **http://127.0.0.1:5173**, connect a provider in **AI settings**, and upload your first document. Initial startup downloads and verifies the pinned retrieval models. Your provider charges apply when you process material or ask questions.
-
-The launcher starts both services in temporary-workspace mode. Use `-SelfHosted` for persistent local storage. For separate terminals, macOS/Linux setup, optional audio/video, or Docker, see [getting started](docs/getting-started.md).
-
 ## Your data and keys
 
 - **Browser storage:** Knowledge bases, original files and chats live in IndexedDB. Export backups before clearing browser data.
@@ -98,6 +81,61 @@ The launcher starts both services in temporary-workspace mode. Use `-SelfHosted`
 - **Local files:** Actual `.env` files, credential files, local datasets and agent instructions are excluded from Git. The committed `.env.example` templates contain no keys.
 
 Read the [security policy](SECURITY.md) and [deployment guide](docs/deployment.md) before exposing a service publicly.
+
+## Current boundaries
+
+Standard PDF ingestion requires selectable text. Scanned pages need the visual slide option with a vision-capable provider or external OCR. Hosted audio/video is not supported. Word previews can paginate differently from Microsoft Word. Browser storage can be cleared or evicted, so keep exported backups. Application login and optional Drive sync are future work.
+
+## Contributing
+
+Fork the repository, clone your fork, and create a branch for one focused change. Replace `YOUR_USERNAME` with your GitHub username.
+
+```sh
+git clone https://github.com/YOUR_USERNAME/luminrag.git
+cd luminrag
+git switch -c my-change
+```
+
+For local development, start with Python 3.12, Node.js 24, and pnpm 10. Node.js 22 also works from 22.13 onward. Follow the [macOS and Linux instructions](docs/getting-started.md#macos-and-linux) or expand the Windows steps below.
+
+<details>
+<summary>Windows setup and launch (PowerShell)</summary>
+
+```powershell
+python -m venv .venv
+.venv/Scripts/python.exe -m pip --isolated install --index-url https://pypi.org/simple --require-hashes --only-binary=:all: -r requirements-bootstrap.lock
+.venv/Scripts/python.exe -m pip --isolated install --index-url https://pypi.org/simple --require-hashes --only-binary=:all: -r requirements-hosted.lock
+.venv/Scripts/python.exe -m pip check
+pnpm --dir frontend install --frozen-lockfile
+.\scripts\run_local.ps1
+```
+
+Open http://127.0.0.1:5173. The first startup downloads and verifies the retrieval models. The launcher starts both services in temporary-workspace mode. Use `-SelfHosted` for persistent local storage.
+
+</details>
+
+Run the frontend checks from the repository root.
+
+```sh
+pnpm --dir frontend lint
+pnpm --dir frontend build
+```
+
+To test a citation by hand, upload a sample PDF, ask a question, and check that the citation opens the right page. The Python and frontend regression suites are maintained separately from the public checkout. If you’re changing the optional Rust code, run the included tests with the Rust 1.91.1 toolchain installed through rustup. The [native setup guide](docs/getting-started.md#native-acceleration) covers the linker and toolchain.
+
+```sh
+cargo +1.91.1 test --locked --offline --manifest-path native/Cargo.toml
+```
+
+Open a pull request against `main` describing what changed and which checks you ran. Keep API keys, private documents, and workspace exports out of commits. See the [contribution guide](CONTRIBUTING.md) for more ways to help.
+
+## Public Docker deployment
+
+Copy `.env.example` to `.env`, set your hostname
+and the token of a dedicated Cloudflare Tunnel, then run
+`docker compose up -d --build --wait --wait-timeout 300`.
+The [deployment guide](docs/deployment.md) covers the one-time dashboard route.
+Docker supplies Python and Node.
 
 ## Documentation
 
@@ -109,10 +147,6 @@ Read the [security policy](SECURITY.md) and [deployment guide](docs/deployment.m
 | Configure limits or call the API | [Configuration and API](docs/reference.md) |
 | Understand the data and reasoning pipeline | [Architecture](code_logic.md) |
 | Run checks or contribute a change | [Contributing](CONTRIBUTING.md) |
-
-## Current boundaries
-
-Standard PDF ingestion requires selectable text; scanned pages need the visual slide option with a vision-capable provider or external OCR. Hosted audio/video is not supported. Word previews can paginate differently from Microsoft Word. Browser storage can be cleared or evicted, so keep exported backups. Application login and optional Drive sync are future work.
 
 ## License
 
