@@ -32,6 +32,10 @@ license: agpl-3.0
   <a href="#documentation">Documentation</a>
 </p>
 
+![Two citations open the highlighted passages in the BERT and RoBERTa reading notes.](docs/media/citations.gif)
+
+*This demo uses a prepared answer and sample reading notes on [BERT](https://aclanthology.org/N19-1423/) and [RoBERTa](https://arxiv.org/abs/1907.11692).*
+
 ## Motivation
 
 “Which slide actually says that?” is the question I wanted LuminRAG to answer. A study tool is much more useful to me if I can check a claim without hunting through a week’s worth of lecture notes. Clicking a citation opens the original page, slide, or passage alongside the answer.
