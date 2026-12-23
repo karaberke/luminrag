@@ -46,7 +46,7 @@ export function exampleAnswer(notebook: ExampleNotebook, question: ExampleQuesti
         id: `${notebook.id}:${source.id}:${passageIndex}`,
         source: source.id,
         title: source.title,
-        section_title: `Passage ${passageIndex + 1}`,
+        section_title: `Prepared summary ${passageIndex + 1} · ${source.credit}`,
         modality: 'document',
         text,
       }
@@ -91,7 +91,7 @@ export const examples: readonly ExampleNotebook[] = [
     questions: [
       {
         id: 'context', topic: 'Self-attention', question: 'How does a word pick up meaning from its neighbors?',
-        answer: 'Think of “bank” in “the river flooded its bank.” **Self-attention** lets the model weigh other words, such as “river,” when it builds a representation of “bank” [1]. In BERT, a clue can come from either side of the word [2].',
+        answer: 'In “the river flooded its bank,” **self-attention** lets the model use “river” as a clue to the meaning of “bank” [1]. BERT can use clues from either side of the word [2].',
         evidence: [{ sourceId: 'attention', passageIndex: 0 }, { sourceId: 'bert', passageIndex: 0 }],
       },
       {

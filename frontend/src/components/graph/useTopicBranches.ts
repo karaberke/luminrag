@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import { errorMessage } from '../../utils/api'
-import { fetchExplorerPage } from './useExplorerPage'
+import type { ExplorerSource } from './useExplorerPage'
 import { TopicExpansion, topicChildPage, type TopicBranch, type TopicChildPage, type TopicNode } from './topicExpansion'
 
 const MAX_CACHED_PAGES = 32
 const pageKey = (id: string, offset: number) => `${offset}/${id}`
 
-export function useTopicBranches(workspaceId: string) {
+export function useTopicBranches(source: ExplorerSource) {
   const [expansion, setExpansion] = useState(() => new TopicExpansion())
   const requests = useRef(new Map<TopicBranch, AbortController>())
   // TopicOverview remounts on a graph revision or workspace switch.
@@ -28,7 +28,7 @@ export function useTopicBranches(workspaceId: string) {
         if (request.signal.aborted) return
         setExpansion(current => current.replace(branch, result))
       }
-      fetchExplorerPage(workspaceId, { view: 'topic', node_id: branch.node.id }, branch.offset, request.signal)
+      source.page({ view: 'topic', node_id: branch.node.id }, branch.offset, request.signal)
         .then(response => {
           if (request.signal.aborted) return
           const page = topicChildPage(response)
@@ -39,7 +39,7 @@ export function useTopicBranches(workspaceId: string) {
           settle({ page })
         }, cause => settle({ error: errorMessage(cause) || 'Could not load child concepts.' }))
     }
-  }, [workspaceId, expansion])
+  }, [source, expansion])
 
   useEffect(() => {
     const active = requests.current

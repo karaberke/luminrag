@@ -44,7 +44,7 @@ license: agpl-3.0
 
 [Open LuminRAG](https://luminrag.karaberke.com/) or follow the [local setup instructions](docs/getting-started.md) to run your own copy.
 
-To try LuminRAG without a key, open **Explore examples** and choose a notebook on Transformers, memory or stellar collisions. Select a topic on the map, open a numbered citation to read the supporting summary, or follow its link to the original paper. The questions and answers are prepared in advance.
+To try LuminRAG without a key, open **Explore examples** and choose a notebook on Transformers, memory or stellar collisions. Choose a prepared question, open a numbered citation to read the supporting summary, or follow its link to the original paper. **Graph** opens the same searchable topic map used for uploaded material. Example answers and their source summaries are prepared in advance.
 
 To work with your own files, follow these steps.
 

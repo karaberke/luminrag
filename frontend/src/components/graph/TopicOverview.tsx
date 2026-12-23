@@ -1,10 +1,10 @@
 import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react'
-import { apiJson, errorMessage } from '../../utils/api'
+import { errorMessage } from '../../utils/api'
 import GraphBoundary from './GraphBoundary'
 import TopicOutline from './TopicOutline'
 import { useTopicBranches } from './useTopicBranches'
 import type { TopicNode } from './topicExpansion'
-import type { ExplorerPage } from './useExplorerPage'
+import type { ExplorerPage, ExplorerSource } from './useExplorerPage'
 
 const TopicMap = lazy(() => import('./TopicMap'))
 
@@ -14,7 +14,7 @@ export interface TopicMapData {
 }
 
 interface Props {
-  workspaceId: string
+  source: ExplorerSource
   visible: boolean
   heading: ReactNode
   children: ReactNode
@@ -25,18 +25,18 @@ interface Props {
   onOpenConcept: (id: string) => void
 }
 
-export default function TopicOverview({ workspaceId, visible, readingSize, page, heading, children, onToggleBranch, onOpenTopic, onOpenConcept }: Props) {
+export default function TopicOverview({ source, visible, readingSize, page, heading, children, onToggleBranch, onOpenTopic, onOpenConcept }: Props) {
   const [data, setData] = useState<TopicMapData | null>(null)
   const [error, setError] = useState('')
-  const { expansion, toggle, showPage } = useTopicBranches(workspaceId)
+  const { expansion, toggle, showPage } = useTopicBranches(source)
   useEffect(() => {
     if (!visible || data || error) return
     const controller = new AbortController()
-    apiJson<TopicMapData>('/api/graph/topics/map', { workspaceId, signal: controller.signal, cache: 'no-store' })
+    source.topics(controller.signal)
       .then(map => { if (!controller.signal.aborted) setData(map) })
       .catch(cause => { if (!controller.signal.aborted) setError(errorMessage(cause)) })
     return () => controller.abort()
-  }, [workspaceId, visible, data, error])
+  }, [source, visible, data, error])
 
   function select(node: TopicNode) {
     if (node.node_type === 'topic' || node.node_type === 'subtopic') {

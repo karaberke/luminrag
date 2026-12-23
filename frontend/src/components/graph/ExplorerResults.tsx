@@ -18,10 +18,11 @@ interface Props {
   onSelect: (node: GraphNode) => void
   onPickAnswer?: () => void
   onViewDetails: (node: GraphNode) => void
+  detailsLabel?: (node: GraphNode) => string
   onViewConnections: (node: GraphNode) => void
 }
 
-export default function ExplorerResults({ page, view, header, footer, readingSize, onSelect, onPickAnswer, onViewDetails, onViewConnections }: Props) {
+export default function ExplorerResults({ page, view, header, footer, readingSize, onSelect, onPickAnswer, onViewDetails, detailsLabel, onViewConnections }: Props) {
   const focus = 'node_id' in view ? page.nodes[0] : undefined
   const [pickedId, setPickedId] = useState<string | null>(null)
   const pickedHeading = useRef<HTMLHeadingElement>(null)
@@ -42,7 +43,7 @@ export default function ExplorerResults({ page, view, header, footer, readingSiz
     {active && <div className="explorer-focus">
       {isAnswer && <h4 ref={pickedHeading} tabIndex={-1}>{active.name}</h4>}
       {active.summary && <p>{active.summary}</p>}
-      <button type="button" className="explorer-link" onClick={() => onViewDetails(active)}>Sources and details</button>
+      <button type="button" className="explorer-link" onClick={() => onViewDetails(active)}>{detailsLabel?.(active) ?? 'Sources and details'}</button>
       {(view.view === 'topic' || isAnswer) && <button type="button" className="explorer-link" onClick={() => onViewConnections(active)}>Explore connections</button>}
     </div>}
     {focus && <h4>{view.view === 'topic' ? 'Child concepts' : 'Connections'}</h4>}

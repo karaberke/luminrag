@@ -1,0 +1,30 @@
+.example-source .reader-source-heading h2 { white-space: normal; overflow-wrap: anywhere; }
+.example-source .sample-original { flex: none; }
+.example-source mark, .example-source .reader-source-text {
+  display: block;
+  margin: 0;
+  font-size: calc(1rem * var(--reading-scale, 1));
+  line-height: 1.6;
+}
+.example-source mark { color: var(--ink); background: var(--moss-wash); border-left: 3px solid var(--moss); padding: .5rem .75rem; }
+.sample-related { margin-top: .5rem; }
+.sample-related h3 { font-size: .9rem; font-weight: 600; margin-bottom: .5rem; }
+.sample-related button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
+  width: 100%;
+  padding: .7rem 0;
+  border-top: 1px solid var(--line);
+  text-align: left;
+  font-size: .9rem;
+}
+.sample-related small { display: block; color: var(--muted-ink); }
+@media (hover: hover) {
+  .sample-related button:hover { color: var(--moss); text-decoration: underline; text-underline-offset: .2em; }
+}
+@media (max-width: 480px) {
+  .example-source .reader-source-header { display: grid; grid-template-columns: auto 1fr; row-gap: 0; }
+  .example-source .sample-original { grid-column: 2; justify-self: start; }
+}

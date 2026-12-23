@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react'
 import { activeWorkspaceId, db, hasPersistentStorage, requestPersistentStorage, type WorkspaceRecord } from '../storage/db'
 import { exportWorkspace, switchWorkspace } from '../utils/workspaces'
 import { errorMessage } from '../utils/api'
-import BrandMark from './BrandMark'
+import { ReaderBrand, GraphButton } from './ReaderControls'
 import { useTheme } from '../theme'
 import { readingSizes } from '../hooks/useReadingSize'
 import './controls.css'
@@ -135,13 +135,7 @@ export default function WorkspaceToolbar({
     <header className="reader-header" aria-busy={busy || undefined}>
       <div className="reader-bar">
         <div className="reader-start">
-          <div className="reader-brand">
-            <BrandMark />
-            <span className="reader-wordmark">LuminRAG</span>
-          </div>
-
-          <span className="reader-vdivider" aria-hidden="true" />
-
+          <ReaderBrand />
           <div ref={workspaceContainerRef} className="reader-disclosure">
             <button
               ref={workspaceTriggerRef}
@@ -234,25 +228,7 @@ export default function WorkspaceToolbar({
             <span>Add<span className="reader-materials-suffix"> materials</span></span>
           </button>
 
-          <button
-            type="button"
-            className="reader-btn reader-btn-secondary"
-            aria-label="Graph"
-            aria-pressed={graphOpen}
-            disabled={disabled && !graphOpen}
-            onClick={(event) => {
-              event.currentTarget.focus({ preventScroll: true })
-              onToggleGraph()
-            }}
-          >
-            <svg className="reader-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-              <circle cx="8" cy="3.75" r="1.5" />
-              <circle cx="3.75" cy="11.75" r="1.5" />
-              <circle cx="12.25" cy="11.75" r="1.5" />
-              <path d="M7.2 5.1L4.55 10.4M8.8 5.1l2.65 5.3M5.25 11.75h5.5" />
-            </svg>
-            Graph
-          </button>
+          <GraphButton open={graphOpen} disabled={disabled && !graphOpen} onClick={onToggleGraph} />
 
           <div ref={moreContainerRef} className="reader-disclosure">
             <button

@@ -9,20 +9,23 @@ const provenance = {
   both: { label: 'Both', title: 'Found by vector search and the knowledge graph' },
 }
 
+export type ExampleSourceAction = { url: string; open: () => void }
+
 interface Props {
   chunk: EvidenceChunk
   index: number
   cited?: boolean
   expanded?: boolean
   onExpandedChange?: (expanded: boolean) => void
+  exampleSource?: ExampleSourceAction
 }
 
-export default function EvidenceChip({ chunk: original, index, cited = false, expanded, onExpandedChange }: Props) {
-  const chunk = evidenceWithContext(original)
+export default function EvidenceChip({ chunk: original, index, cited = false, expanded, onExpandedChange, exampleSource }: Props) {
+  const chunk = exampleSource ? original : evidenceWithContext(original)
   const [localExpanded, setLocalExpanded] = useState(false)
   const isExpanded = expanded ?? localExpanded
   const passageId = useId()
-  const filename = sourceDisplayName(chunk)
+  const filename = exampleSource ? chunk.title || chunk.source : sourceDisplayName(chunk)
   const location = sourceLocation(chunk)
   const route = chunk.retrieval_source && provenance[chunk.retrieval_source]
 
@@ -49,10 +52,11 @@ export default function EvidenceChip({ chunk: original, index, cited = false, ex
         <button type="button" aria-expanded={isExpanded} aria-controls={passageId} onClick={togglePassage}>{isExpanded ? 'Collapse passage' : 'Show full passage'}</button>
         <button type="button" aria-haspopup="dialog" onClick={event => {
           event.currentTarget.focus({ preventScroll: true })
-          openSourceEvidence(chunk)
+          if (exampleSource) exampleSource.open()
+          else openSourceEvidence(chunk)
         }}>View in source</button>
         {chunk.modality !== 'note' && (
-          <a href={chunkSourceUrl(chunk)} target="_blank" rel="noreferrer" aria-label={`Open original ${filename}`}>
+          <a href={exampleSource ? exampleSource.url : chunkSourceUrl(chunk)} target="_blank" rel="noreferrer" aria-label={`Open original ${filename}`}>
             Open original <span aria-hidden="true">↗</span>
           </a>
         )}

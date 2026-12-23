@@ -1,13 +1,13 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { GraphData, GraphNode } from '../types'
 import type { GraphTab } from '../utils/graph'
 import ExplorerResults from './graph/ExplorerResults'
 import TopicOverview from './graph/TopicOverview'
-import { PAGE_SIZE, useExplorerPage, type ExplorerView } from './graph/useExplorerPage'
+import { PAGE_SIZE, useExplorerPage, workspaceExplorer, type ExplorerSource, type ExplorerView } from './graph/useExplorerPage'
 import './graph/explorer.css'
 
 interface Props {
-  workspaceId: string
+  source: ExplorerSource
   revision: number
   readingSize: number
   answerIds: readonly string[]
@@ -15,6 +15,7 @@ interface Props {
   onScopeChange: (scope: GraphTab) => void
   onNavigate?: () => void
   onViewDetails: (node: GraphNode, slice: GraphData) => void
+  detailsLabel?: (node: GraphNode) => string
 }
 
 interface Location { view: ExplorerView; offset: number }
@@ -28,19 +29,19 @@ function sectionTitle(view: ExplorerView, focus?: GraphNode) {
   }
 }
 
-interface ReaderProps extends Pick<Props, 'workspaceId' | 'revision' | 'readingSize' | 'onViewDetails' | 'onNavigate'> {
+interface ReaderProps extends Pick<Props, 'source' | 'revision' | 'readingSize' | 'onViewDetails' | 'onNavigate' | 'detailsLabel'> {
   initialView: ExplorerView
   hasAnswer: boolean
   changeScope: (scope: GraphTab, nodeId?: string) => void
 }
 
-function ExplorerReader({ workspaceId, revision, readingSize, onViewDetails, onNavigate, initialView, hasAnswer, changeScope }: ReaderProps) {
+function ExplorerReader({ source, revision, readingSize, onViewDetails, detailsLabel, onNavigate, initialView, hasAnswer, changeScope }: ReaderProps) {
   const [history, setHistory] = useState<Location[]>(() => {
     const entry = { view: initialView, offset: 0 }
     return initialView.view === 'concept' ? [{ view: { view: 'topics' }, offset: 0 }, entry] : [entry]
   })
   const { view, offset } = history[history.length - 1]
-  const { page, error, retry } = useExplorerPage(workspaceId, revision, view, offset)
+  const { page, error, retry } = useExplorerPage(source, revision, view, offset)
   const heading = useRef<HTMLHeadingElement>(null)
   const focusAfterLoad = useRef(initialView.view === 'concept')
   const focus = 'node_id' in view ? page?.nodes[0] : undefined
@@ -116,21 +117,25 @@ function ExplorerReader({ workspaceId, revision, readingSize, onViewDetails, onN
       </form>}
     </div>
     <div className={view.view === 'topics' || (view.view !== 'search' && !!page?.nodes.length) ? 'explorer-body explorer-body--map' : 'explorer-body'}>
-      {initialView.view !== 'answer' && <TopicOverview key={revision} workspaceId={workspaceId} visible={view.view === 'topics'}
+      {initialView.view !== 'answer' && <TopicOverview key={revision} source={source} visible={view.view === 'topics'}
         readingSize={readingSize} heading={header} page={view.view === 'topics' ? page : undefined} onToggleBranch={onNavigate}
         onOpenTopic={id => navigate({ view: 'topic', node_id: id })} onOpenConcept={id => navigate({ view: 'concept', node_id: id })}>
         {status}{footer}
       </TopicOverview>}
       {view.view !== 'topics' && (page
         ? <ExplorerResults page={page} view={view} header={header} footer={footer} readingSize={readingSize}
-          onSelect={select} onPickAnswer={onNavigate} onViewDetails={node => onViewDetails(node, page)}
+          onSelect={select} onPickAnswer={onNavigate} detailsLabel={detailsLabel} onViewDetails={node => onViewDetails(node, page)}
           onViewConnections={node => view.view === 'answer' ? changeScope('full', node.id) : navigate({ view: 'concept', node_id: node.id })} />
         : <>{header}{status}</>)}
     </div>
   </section>
 }
 
-export default function GraphExplorer({ scope, answerIds, onScopeChange, ...props }: Props) {
+type ExplorerProps = Props | (Omit<Props, 'source'> & { workspaceId: string })
+
+export default function GraphExplorer({ scope, answerIds, onScopeChange, ...props }: ExplorerProps) {
+  const input = 'source' in props ? props.source : props.workspaceId
+  const source = useMemo(() => typeof input === 'string' ? workspaceExplorer(input) : input, [input])
   const [entryId, setEntryId] = useState<string | null>(null)
   const initialView: ExplorerView = scope === 'subgraph' ? { view: 'answer', hops: answerIds }
     : entryId ? { view: 'concept', node_id: entryId } : { view: 'topics' }
@@ -138,6 +143,6 @@ export default function GraphExplorer({ scope, answerIds, onScopeChange, ...prop
     setEntryId(nodeId)
     onScopeChange(next)
   }
-  return <ExplorerReader key={JSON.stringify([props.workspaceId, initialView])} {...props} initialView={initialView}
+  return <ExplorerReader key={JSON.stringify([source.id, initialView])} {...props} source={source} initialView={initialView}
     hasAnswer={answerIds.length > 0} changeScope={changeScope} />
 }

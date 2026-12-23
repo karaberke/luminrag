@@ -1,6 +1,6 @@
 import { useId, useState } from 'react'
 import type { Message, RoutingMode } from '../types'
-import EvidenceChip from './EvidenceChip'
+import EvidenceChip, { type ExampleSourceAction } from './EvidenceChip'
 import ReflectionBadge from './ReflectionBadge'
 import RichText from './LazyRichText'
 import { answerCitations } from '../utils/citations'
@@ -15,11 +15,12 @@ const modeLabel: Record<RoutingMode, string> = {
 }
 
 interface Props {
-  message: Message
+  message: Omit<Message, 'timestamp' | 'id'>
   onViewGraph?: () => void
+  exampleSource?: (index: number) => ExampleSourceAction
 }
 
-export default function MessageBubble({ message, onViewGraph }: Props) {
+export default function MessageBubble({ message, onViewGraph, exampleSource }: Props) {
   const [showEvidence, setShowEvidence] = useState(false)
   const [expandedChips, setExpandedChips] = useState<Set<number>>(() => new Set())
   const evidenceId = useId()
@@ -28,6 +29,10 @@ export default function MessageBubble({ message, onViewGraph }: Props) {
   const { text, indices: cited } = answerCitations(message)
   const evidence = message.evidence ?? []
   const hops = message.hops?.length ?? 0
+  const openCitation = (index: number) => {
+    if (exampleSource) exampleSource(index).open()
+    else openSourceEvidence(evidence[index])
+  }
 
   const setChipExpanded = (index: number, expanded: boolean) =>
     setExpandedChips((previous) => {
@@ -40,7 +45,7 @@ export default function MessageBubble({ message, onViewGraph }: Props) {
   return (
     <article className="reader-turn">
       <div className="reader-answer">
-        <RichText text={text} citations={{ indices: cited, open: index => openSourceEvidence(evidence[index]) }} />
+        <RichText text={text} citations={{ indices: cited, open: openCitation }} />
       </div>
 
       <div className="answer-tools">
@@ -48,7 +53,7 @@ export default function MessageBubble({ message, onViewGraph }: Props) {
           <button type="button" className="answer-evidence-toggle" aria-expanded={showEvidence}
             aria-controls={evidenceId} onClick={() => setShowEvidence(value => !value)}>
             <span aria-hidden="true">{showEvidence ? '▾' : '▸'}</span>
-            {evidence.length} retrieved passage{evidence.length !== 1 && 's'} · {cited.size} cited
+            {evidence.length} {exampleSource ? 'prepared' : 'retrieved'} passage{evidence.length !== 1 && 's'} · {cited.size} cited
           </button>
         )}
         {onViewGraph && (
@@ -69,7 +74,7 @@ export default function MessageBubble({ message, onViewGraph }: Props) {
       {evidence.length > 0 && (
         <div id={evidenceId} className="reader-evidence" hidden={!showEvidence}>
           {showEvidence && evidence.map((chunk, index) => (
-            <EvidenceChip key={chunk.id} chunk={chunk} index={index} cited={cited.has(index)}
+            <EvidenceChip key={chunk.id} chunk={chunk} index={index} cited={cited.has(index)} exampleSource={exampleSource?.(index)}
               expanded={expandedChips.has(index)} onExpandedChange={expanded => setChipExpanded(index, expanded)} />
           ))}
         </div>

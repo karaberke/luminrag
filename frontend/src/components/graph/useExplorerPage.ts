@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { GraphData } from '../../types'
 import { apiJson, errorMessage } from '../../utils/api'
+import type { TopicMapData } from './TopicOverview'
 
 export type ExplorerView =
   | { view: 'topics' }
@@ -18,29 +19,39 @@ export interface ExplorerPage extends GraphData {
 
 export const PAGE_SIZE = 12
 
-export function fetchExplorerPage(workspaceId: string, view: ExplorerView, offset: number, signal: AbortSignal) {
-  return apiJson<ExplorerPage>('/api/graph/explore', {
-    method: 'POST', json: { ...view, offset, limit: PAGE_SIZE },
-    workspaceId, signal, cache: 'no-store',
-  })
+export interface ExplorerSource {
+  id: string
+  topics: (signal: AbortSignal) => Promise<TopicMapData>
+  page: (view: ExplorerView, offset: number, signal: AbortSignal) => Promise<ExplorerPage>
+}
+
+export function workspaceExplorer(workspaceId: string): ExplorerSource {
+  return {
+    id: workspaceId,
+    topics: signal => apiJson<TopicMapData>('/api/graph/topics/map', { workspaceId, signal, cache: 'no-store' }),
+    page: (view, offset, signal) => apiJson<ExplorerPage>('/api/graph/explore', {
+      method: 'POST', json: { ...view, offset, limit: PAGE_SIZE },
+      workspaceId, signal, cache: 'no-store',
+    }),
+  }
 }
 
 type Result = { page: ExplorerPage; error?: never } | { page?: never; error: string }
 
-export function useExplorerPage(workspaceId: string, revision: number, view: ExplorerView, offset: number) {
+export function useExplorerPage(source: ExplorerSource, revision: number, view: ExplorerView, offset: number) {
   const [attempt, setAttempt] = useState(0)
   const [result, setResult] = useState<{ key: string; value: Result }>()
-  const key = JSON.stringify([workspaceId, revision, view, offset, attempt])
+  const key = JSON.stringify([source.id, revision, view, offset, attempt])
 
   useEffect(() => {
     const controller = new AbortController()
     const publish = (value: Result) => {
       if (!controller.signal.aborted) setResult({ key, value })
     }
-    fetchExplorerPage(workspaceId, view, offset, controller.signal)
+    source.page(view, offset, controller.signal)
       .then(page => publish({ page }), cause => publish({ error: errorMessage(cause) }))
     return () => controller.abort()
-  }, [workspaceId, view, offset, key])
+  }, [source, view, offset, key])
 
   const current = result?.key === key ? result.value : undefined
   return { page: current?.page, error: current?.error, retry: () => setAttempt(value => value + 1) }
