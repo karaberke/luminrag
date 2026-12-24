@@ -1,6 +1,7 @@
-import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react'
+import { lazy, useEffect, useState, type ReactNode } from 'react'
 import { errorMessage } from '../../utils/api'
-import GraphBoundary from './GraphBoundary'
+import LazyView from '../LazyView'
+import SimpleMap from './SimpleMap'
 import TopicOutline from './TopicOutline'
 import { useTopicBranches } from './useTopicBranches'
 import type { TopicNode } from './topicExpansion'
@@ -49,11 +50,12 @@ export default function TopicOverview({ source, visible, readingSize, page, head
     {data?.nodes.length !== 0 && <section aria-label="Topic map" className="topic-overview graph-map-pane">
       {error ? <p role="alert">Could not load the topic map. {error} <button className="explorer-link" onClick={() => setError('')}>Retry</button></p>
         : data ? <>
-          <GraphBoundary fallback="Choose a topic from the outline.">
-            <Suspense fallback={<p role="status">Opening topic map…</p>}>
-              <TopicMap data={data} expansion={expansion} readingSize={readingSize} onSelect={select} />
-            </Suspense>
-          </GraphBoundary>
+          <LazyView loading={<p role="status">Opening topic map…</p>} fallback={page && <>
+            <SimpleMap page={page} topics={data} expansion={expansion} onSelect={select} />
+            {page.nodes.length < data.nodes.length && <p className="explorer-meta">The map shows topics on this page.</p>}
+          </>}>
+            <TopicMap data={data} expansion={expansion} readingSize={readingSize} onSelect={select} />
+          </LazyView>
           <p className="explorer-meta">{data.nodes.length.toLocaleString()} {data.nodes.length === 1 ? 'topic' : 'topics'} · {data.edges.length.toLocaleString()} direct topic {data.edges.length === 1 ? 'link' : 'links'}</p>
         </> : <p role="status">Loading topic map…</p>}
     </section>}

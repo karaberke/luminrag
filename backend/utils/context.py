@@ -9,13 +9,15 @@ import re
 
 from markdown_it import MarkdownIt
 
+from backend.retrieval.named_pdf import pdf_heading
 from backend.schemas import Chunk, CitationSpan, ProposedQuote, RetrievalResult
 from backend.utils.citation_tables import TableRow, passage_tables, stated_table_row, table_evidence
-from backend.utils.query_intent import multi_document_source_limit
+from backend.utils.query_intent import all_documents, multi_document_source_limit
 from backend.utils.text import find_quote_span
 
 DEFAULT_GENERATION_CONTEXT_CHARS = 4000
 DEFAULT_MULTI_DOCUMENT_CONTEXT_CHARS = 12000
+_MIN_DOCUMENT_CHARS = 100
 _SEPARATOR = "\n\n"
 _TRUNCATION = "... (truncated — context limit reached)"
 
@@ -23,17 +25,18 @@ _TRUNCATION = "... (truncated — context limit reached)"
 def generation_context_chars(question: str | None, config: dict) -> int:
     """Passage budget shared by generation and answer reflection.
 
-    Explicit multi-document questions use generator.multi_document_max_context_chars;
-    all others use generator.max_context_chars. Each configured value wins as is.
+    All-document searches and explicit comparisons share the multi-document
+    budget. Each configured value wins as is.
     """
     generator = config.get("generator", {})
-    if multi_document_source_limit(question):
+    if all_documents(question, config) or multi_document_source_limit(question):
         return generator.get("multi_document_max_context_chars", DEFAULT_MULTI_DOCUMENT_CONTEXT_CHARS)
     return generator.get("max_context_chars", DEFAULT_GENERATION_CONTEXT_CHARS)
 
 
 def _header(index: int, chunk: Chunk) -> str:
-    return f"[{index}] ({chunk.modality}) "
+    heading = pdf_heading(chunk)
+    return f"[{index}] ({chunk.modality}) " + (f"{heading}\n" if heading else "")
 
 
 def _greedy_chunks(chunks: list[Chunk], budget: int) -> list[Chunk]:
@@ -53,7 +56,7 @@ def _greedy_chunks(chunks: list[Chunk], budget: int) -> list[Chunk]:
     return included
 
 
-def _fair_shares(demands: list[int], total: int) -> list[int]:
+def _fair_shares(demands: list[int], total: int, minimums: list[int] | None = None) -> list[int]:
     """Water-fill *total* characters; short demands release room to longer ones."""
     shares = [0] * len(demands)
     remaining = max(0, total)
@@ -61,10 +64,15 @@ def _fair_shares(demands: list[int], total: int) -> list[int]:
     for position, i in enumerate(order):
         shares[i] = min(demands[i], remaining // (len(order) - position))
         remaining -= shares[i]
+    if minimums and any(share < floor for share, floor in zip(shares, minimums)):
+        # A source with several early passages may need more than an equal
+        # share just to keep every passage numbered. Reserve those floors first.
+        extras = _fair_shares([d - m for d, m in zip(demands, minimums)], total - sum(minimums))
+        return [m + extra for m, extra in zip(minimums, extras)]
     return shares
 
 
-def _source_balanced_chunks(chunks: list[Chunk], budget: int, source_limit: int) -> list[Chunk] | None:
+def _source_balanced_chunks(chunks: list[Chunk], budget: int, source_limit: int | None) -> list[Chunk] | None:
     """Split the budget across the first represented sources, or None for greedy.
 
     Returns a contiguous prefix of *chunks* in original order, ending at the
@@ -72,29 +80,50 @@ def _source_balanced_chunks(chunks: list[Chunk], budget: int, source_limit: int)
     number. Each source gets a fair share of the text budget, split again over
     its own passages in that prefix; every passage keeps a prefix from offset 0.
     """
-    first_index: dict[str, int] = {}
-    for index, chunk in enumerate(chunks):
-        if chunk.source_id not in first_index:
-            if len(first_index) >= source_limit:
+    # Find the last feasible representative in one pass, even if the
+    # retrieved collection far exceeds the budget.
+    cover_all = source_limit is None
+    seen: set[str] = set()
+    representatives: list[tuple[int, int]] = []
+    minimums: list[int] = []
+    reserved = 0
+    remaining = budget
+    for index, chunk in enumerate(chunks, start=1):
+        first = chunk.source_id not in seen
+        remaining -= len(_header(index, chunk)) + (len(_SEPARATOR) if index > 1 else 0)
+        floor = 1
+        if cover_all:
+            floor = min(len(chunk.text), _MIN_DOCUMENT_CHARS if first else 1)
+        reserved += floor
+        if remaining < reserved:
+            break
+        minimums.append(floor)
+        if first:
+            seen.add(chunk.source_id)
+            representatives.append((index, remaining))
+            if len(seen) == source_limit:
                 break
-            first_index[chunk.source_id] = index
-    representatives = list(first_index.values())
-    for count in range(len(representatives), 1, -1):
-        prefix = chunks[:representatives[count - 1] + 1]
-        overhead = sum(len(_header(index, chunk)) for index, chunk in enumerate(prefix, start=1))
-        text_budget = budget - overhead - len(_SEPARATOR) * (len(prefix) - 1)
-        if text_budget < len(prefix):
-            continue
+    if cover_all and not representatives:
+        return []
+    for end, text_budget in reversed(representatives):
+        if not cover_all and end == 1:
+            return None
+        prefix = chunks[:end]
         if sum(len(chunk.text) for chunk in prefix) <= text_budget:
+            if cover_all:
+                # Don't partially include the next document below its minimum.
+                return _greedy_chunks(chunks[:len(minimums)], budget)
             return None  # the ordinary greedy view already shows every representative
         members: dict[str, list[int]] = {}
         for index, chunk in enumerate(prefix):
             members.setdefault(chunk.source_id, []).append(index)
+        floors = [sum(minimums[i] for i in group) for group in members.values()] if cover_all else None
         source_shares = _fair_shares([sum(len(prefix[i].text) for i in group) for group in members.values()],
-                                     text_budget)
+                                     text_budget, floors)
         limits = [0] * len(prefix)
         for group, share in zip(members.values(), source_shares):
-            for i, limit in zip(group, _fair_shares([len(prefix[i].text) for i in group], share)):
+            passage_floors = [minimums[i] for i in group] if cover_all else None
+            for i, limit in zip(group, _fair_shares([len(prefix[i].text) for i in group], share, passage_floors)):
                 limits[i] = limit
         if any(chunk.text and not limit for chunk, limit in zip(prefix, limits)):
             continue
@@ -103,22 +132,24 @@ def _source_balanced_chunks(chunks: list[Chunk], budget: int, source_limit: int)
     return None
 
 
-def context_chunks(result: RetrievalResult, max_chars: int, *, question: str | None = None) -> list[Chunk]:
+def context_chunks(result: RetrievalResult, max_chars: int, *, question: str | None = None,
+                   config: dict | None = None) -> list[Chunk]:
     """Keep bounded passage prefixes with offsets relative to original text.
 
-    With *question* naming an explicit multi-document comparison, the budget is
-    shared across the first represented sources instead of letting one long
-    passage consume it. Otherwise (and without *question*) selection is greedy.
+    Share the budget across requested sources for all-document searches and
+    explicit comparisons. Ordinary searches use a greedy prefix.
     """
     max_chars = max(0, max_chars)
-    full_size = sum(len(f"[{index}] ({chunk.modality}) {chunk.text}")
-                    for index, chunk in enumerate(result.chunks, start=1))
-    full_size += len(_SEPARATOR) * max(0, len(result.chunks) - 1)
+    full_size = len(_SEPARATOR) * max(0, len(result.chunks) - 1)
+    for index, chunk in enumerate(result.chunks, start=1):
+        full_size += len(_header(index, chunk)) + len(chunk.text)
+        if full_size > max_chars:
+            break
     # Reserve the notice so headers and separators also fit the same budget.
     budget = max_chars if full_size <= max_chars else max(0, max_chars - len(_SEPARATOR) - len(_TRUNCATION))
-    if question is not None and full_size > max_chars:
-        source_limit = multi_document_source_limit(question)
-        if source_limit:
+    if full_size > max_chars:
+        source_limit = None if all_documents(question, config or {}) else multi_document_source_limit(question)
+        if source_limit != 0:
             balanced = _source_balanced_chunks(result.chunks, budget, source_limit)
             if balanced is not None:
                 return balanced
@@ -397,17 +428,19 @@ class PassageContext:
                 for n, (start, end) in ordered[:MAX_QUOTES]]
 
 
-def prepare_context(result: RetrievalResult, max_chars: int, *, question: str | None = None) -> PassageContext:
+def prepare_context(result: RetrievalResult, max_chars: int, *, question: str | None = None,
+                    config: dict | None = None) -> PassageContext:
     if result.routing_mode == "none":
         return PassageContext([], "(no source context required)", requires_sources=False)
     if not result.chunks:
         return PassageContext([], "(no context retrieved)"[:max(0, max_chars)])
-    included = context_chunks(result, max_chars, question=question)
-    lines = [f"[{index}] ({chunk.modality}) {chunk.text}" for index, chunk in enumerate(included, start=1)]
+    included = context_chunks(result, max_chars, question=question, config=config)
+    lines = [_header(index, chunk) + chunk.text for index, chunk in enumerate(included, start=1)]
     if len(included) < len(result.chunks) or any(chunk.text != original.text for chunk, original in zip(included, result.chunks)):
         lines.append(_TRUNCATION)
     return PassageContext(included, _SEPARATOR.join(lines)[:max(0, max_chars)])
 
 
-def format_context(result: RetrievalResult, max_chars: int, *, question: str | None = None) -> str:
-    return prepare_context(result, max_chars, question=question).text
+def format_context(result: RetrievalResult, max_chars: int, *, question: str | None = None,
+                   config: dict | None = None) -> str:
+    return prepare_context(result, max_chars, question=question, config=config).text

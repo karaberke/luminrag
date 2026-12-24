@@ -31,10 +31,11 @@ from backend.db.document_store import DocumentStore
 from backend.credentials import is_hosted
 from backend.native import top_k_rows
 from backend.retrieval.embedder import PINNED_EMBEDDING_MODELS, Embedder, query_embedding
-from backend.retrieval.named_pdf import NamedPDF, match_pdf_title
+from backend.retrieval.named_pdf import NamedPDF, match_pdf_title, matching_heading
+from backend.retrieval.pdf_keywords import keyword_expression
 from backend.retrieval.slide_context import use_slide_context
 from backend.schemas import Chunk, RetrievalResult
-from backend.utils.query_intent import is_figure_question, multi_document_source_limit
+from backend.utils.query_intent import all_documents, is_figure_question, multi_document_source_limit
 
 logger = logging.getLogger(__name__)
 
@@ -242,6 +243,9 @@ class VectorIndex:
         # build(), add(), and load() replace this list when index membership changes.
         return store.presentation_keyword_ids(self._chunk_ids, expression, _KEYWORD_CANDIDATES)
 
+    def pdf_keyword_ids(self, store: DocumentStore, query: str, limit: int, source_id: str | None) -> list[str]:
+        return store.pdf_keyword_ids(self._chunk_ids, query, limit, source_id)
+
     def add_complementary_slides(self, query: str, store: DocumentStore, chunks: list[Chunk]) -> list[Chunk]:
         # Reserve two of the existing twelve cross-encoder candidates. Translation, OCR and
         # notes remain the original indexed passages, with their original citation identifiers.
@@ -267,18 +271,12 @@ _LECTURE = re.compile(r"\blecture\s*(\d{1,5})\b", re.I)
 
 _TABLE = re.compile(r"\b(?:tables?|rows?|columns?|cells?)\b", re.I)
 _KEYWORD_CANDIDATES = 12
-_STOP_WORDS = frozenset(
-    "and are as at be by can do does each for from given how if in into is it its of on or "
-    "should than that the their then these this to use what when where which why with would".split()
-)
 
 
 def _presentation_terms(question: str, *, include_figures: bool = False) -> str:
     if _SLIDE.search(question) or _TABLE.search(question) or multi_document_source_limit(question) or (not include_figures and is_figure_question(question)):
         return ""
-    words = dict.fromkeys(w for w in re.findall(r"[^\W_]+", question.casefold()) if len(w) > 1 and w not in _STOP_WORDS)
-    # Bound Boolean-query complexity independently of the HTTP question length.
-    return " OR ".join(f'"{word}"' for word in list(words)[:128])
+    return keyword_expression(question)
 
 
 def _fuse_rankings(dense: list[str], keywords: list[str], limit: int) -> list[str]:
@@ -324,6 +322,24 @@ def _include_named_pdf_match(paper: NamedPDF, chunks: list[Chunk], index: Vector
     return chunks
 
 
+def _cover_sources(ranked: list[str], store: DocumentStore, limit: int) -> list[str]:
+    """Pick the highest-ranked passage from each visible file, then fill unused slots."""
+    sources = store.visible_chunk_sources()
+    first: dict[str, str] = {}
+    for cid in ranked:
+        if cid in sources:
+            first.setdefault(sources[cid], cid)
+            if len(first) == limit:
+                return list(first.values())
+    chosen = dict.fromkeys(first.values())
+    for cid in ranked:
+        if cid in sources:
+            chosen[cid] = None
+            if len(chosen) == limit:
+                break
+    return list(chosen)
+
+
 def retrieve_dense(
     query: str,
     index: VectorIndex,
@@ -356,14 +372,36 @@ def retrieve_dense(
         terms = _presentation_terms(query, include_figures=figure_keywords) if use_keywords else ""
         keywords = index.presentation_keyword_ids(store, terms) if terms else []
         limit = _KEYWORD_CANDIDATES if keywords or slide_search else top_k
-        paper = match_pdf_title(query, store.source_filenames())
+        coverage = all_documents(query, config)
+        paper = None if coverage else match_pdf_title(query, store.source_filenames())
+        source_id = paper.source_id if paper else None
         if paper:
-            hits = index.search(query, top_k, query_vector=query_vector, allowed_ids=store.pdf_chunk_ids(paper.source_id))
+            keywords = []
+        search_pdf = top_k > 1 and not slide_search and store.has_pdf()
+        if search_pdf and settings.get("pdf_keyword_search") is True:
+            limit = max(limit, _KEYWORD_CANDIDATES)
+            keywords = index.pdf_keyword_ids(store, query, limit, source_id) or keywords
+        if coverage:
+            limit = len(index)
+        if paper:
+            hits = index.search(query, limit, query_vector=query_vector, allowed_ids=store.pdf_chunk_ids(paper.source_id))
         else:
             hits = index.search(query, limit) if query_vector is None else index.search(query, limit, query_vector=query_vector)
         ids = [cid for cid, _ in hits]
-        if keywords and not paper:
-            ids = _fuse_rankings(ids, keywords, limit if slide_search else top_k)
+        slots = limit if coverage or slide_search else top_k
+        if keywords:
+            ids = _fuse_rankings(ids, keywords, slots)
+        else:
+            ids = ids[:slots]
+        if search_pdf:
+            headings = store.pdf_section_starts(source_id)
+            if headings:
+                match = matching_heading(query, headings, set(index.chunk_ids))
+                if match and match not in ids[:top_k]:
+                    ids = list(dict.fromkeys([*ids[:top_k - 1], match, *ids[top_k - 1:]]))[:slots]
+        if coverage:
+            cap = max(1, int(config.get("graph_retriever", {}).get("max_chunks", 80)))
+            ids = _cover_sources(ids, store, cap)
         chunks = store.get_chunks_by_ids(ids)
         if len(chunks) != len(ids):
             logger.warning("Skipping %d indexed chunks missing from the document store", len(ids) - len(chunks))

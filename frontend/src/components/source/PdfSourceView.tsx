@@ -46,7 +46,7 @@ export default function PdfSourceView({ original, chunk, quote, onResolvedCitedP
   const [total, setTotal] = useState(0)
   const [width, setWidth] = useState(700)
   const [status, setStatus] = useState('Opening the cited PDF page…')
-  const [location, setLocation] = useState<'locating' | 'ready' | 'ambiguous'>(quote && (chunk.page_end ?? 1) > (chunk.page ?? 1) ? 'locating' : 'ready')
+  const [locationWarning, setLocationWarning] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const host = useRef<HTMLDivElement>(null)
   const pageHost = useRef<HTMLDivElement>(null)
@@ -98,16 +98,17 @@ export default function PdfSourceView({ original, chunk, quote, onResolvedCitedP
 
   const loaded = async (pdf: PDFDocumentProxy) => {
     const file = opened.current
-    const start = Math.min(pdf.numPages, Math.max(1, chunk.page ?? 1))
+    const reportedPage = chunk.page ?? 1
+    const start = Number.isSafeInteger(reportedPage) ? Math.min(pdf.numPages, Math.max(1, reportedPage)) : 1
     const reportedEnd = Math.min(pdf.numPages, Math.max(start, chunk.page_end ?? start))
     const end = Math.min(reportedEnd, start + 15)
     let target = start
-    let unresolved: string | null = null
+    let unresolved = reportedPage !== start ? `The cited page (${reportedPage}) is outside this ${pdf.numPages}-page PDF.` : null
     // Only a unique quote match is reported upward; the start-page fallback is not an exact citation.
     let exact = false
     try {
       // Search only the backend-reported source span for older bundles without exact quote-page maps.
-      if (quote && reportedEnd > start) {
+      if (!unresolved && quote && reportedEnd > start) {
         const pages: Array<{ page: number; text: string }> = []
         if (reportedEnd <= end) for (let candidate = start; candidate <= end; candidate++) {
           const sourcePage = await pdf.getPage(candidate)
@@ -115,13 +116,13 @@ export default function PdfSourceView({ original, chunk, quote, onResolvedCitedP
           pages.push({ page: candidate, text: content.items.map((item) => 'str' in item ? item.str : '').join(' ') })
         }
         const resolved = resolveSourceQuotePage(pages, quote, passage)
-        if (resolved === null) unresolved = 'The quote could not be uniquely located within the reported source pages. Read the supporting quote beside the original and use the page controls.'
+        if (resolved === null) unresolved = 'The quote could not be uniquely located within the cited pages. Expand “Supporting quote” to read it.'
         target = resolved ?? start
         exact = resolved !== null
       }
-    } catch { unresolved = 'The cited page is open. Use the page controls to read the source.' }
+    } catch { unresolved = 'Could not check the cited pages for a match. Expand “Supporting quote” to read it.' }
     if (!alive.current || !file || opened.current !== file) return
-    setLocation(unresolved ? 'ambiguous' : 'ready')
+    setLocationWarning(unresolved)
     if (unresolved) setStatus(unresolved)
     setTotal(pdf.numPages); setPage(target); setCitedPage(target)
     if (exact) onResolvedCitedPage(target)
@@ -133,12 +134,12 @@ export default function PdfSourceView({ original, chunk, quote, onResolvedCitedP
     if (requested.current.page !== settledPage || requested.current.width !== settledWidth) return
     setShown((value) => value?.page === settledPage && value.width === settledWidth ? value : { page: settledPage, width: settledWidth })
     if (outcome === 'failed') setStatus(`PDF page ${settledPage} could not be rendered. Open the original to read it.`)
-    else if (location !== 'ready') return
+    else if (locationWarning) setStatus(locationWarning)
     else if (outcome === 'no-text' || !layer) setStatus(`PDF page ${settledPage} is visible, but selectable text is unavailable.`)
     else if (settledPage !== citedPage) setStatus(`PDF page ${settledPage}. The ${quote ? 'supporting quote' : 'cited passage'} is on page ${citedPage}.`)
     else if (highlightSourceText(layer, quote || passage, true, passage).length) setStatus(`${quote ? 'Supporting quote' : 'Cited passage'} highlighted on PDF page ${settledPage}.`)
-    else setStatus(quote ? `PDF page ${settledPage}. An exact selectable-text match was not found on this page; the supporting quote remains visible beside it.` : `PDF page ${settledPage}. Read the cited passage beside the original page.`)
-  }, [citedPage, location, quote, passage])
+    else setStatus(`No exact text match on PDF page ${settledPage}. Expand “${quote ? 'Supporting quote' : 'Saved passage'}” to read the text.`)
+  }, [citedPage, locationWarning, quote, passage])
 
   const navigate = (next: (value: number) => number, citation = false) => {
     scrollToCitation.current = citation
@@ -148,7 +149,7 @@ export default function PdfSourceView({ original, chunk, quote, onResolvedCitedP
   // Keep the displayed page until the requested page (or width) has fully rendered: at most two Page instances.
   const pending = shown !== null && (shown.page !== page || shown.width !== width)
   // Until `loaded` has set the total and cited page, a click would be silently overwritten.
-  const navigable = total > 0 && location !== 'locating'
+  const navigable = total > 0
   const slots: PageTarget[] = shown && pending ? [shown, { page, width }] : [{ page, width }]
 
   return <div ref={host} className="min-w-0">
@@ -156,9 +157,9 @@ export default function PdfSourceView({ original, chunk, quote, onResolvedCitedP
       <button disabled={!navigable || page <= 1} onClick={() => navigate((value) => value - 1)} className="rounded-lg border border-[var(--lumin-border)] px-2 py-1 disabled:opacity-40">Previous page</button>
       <output aria-label="PDF page number" aria-live="off">Page {page}{total ? ` of ${total}` : ''}</output>
       <button disabled={!navigable || page >= total} onClick={() => navigate((value) => value + 1)} className="rounded-lg border border-[var(--lumin-border)] px-2 py-1 disabled:opacity-40">Next page</button>
-      {page !== citedPage && <button onClick={() => { navigate(() => citedPage, true); pageHost.current?.focus({ preventScroll: true }) }} className="underline ml-auto">Back to cited page</button>}
+      {page !== citedPage && <button onClick={() => { navigate(() => citedPage, true); pageHost.current?.focus({ preventScroll: true }) }} className="underline ml-auto">{locationWarning ? `Back to page ${citedPage}` : 'Back to cited page'}</button>}
     </div>
-    <p role="status" className="mb-3 text-xs text-[var(--lumin-muted)]">{pending && shown.page !== page ? `Rendering PDF page ${page}…` : status}</p>
+    {!error && <p role="status" className="mb-3 text-xs text-[var(--lumin-muted)]">{pending && shown.page !== page ? `Rendering PDF page ${page}…` : status}</p>}
     {error ? <p role="alert" className="text-sm text-red-500">{error}</p> : data ? <Document file={data} options={PDF_OPTIONS} suspense={false} onLoadSuccess={(pdf) => { loaded(pdf) }} onLoadError={(cause) => setError(cause.message)} onPassword={() => setError('This PDF is password-protected. Open the original with your PDF reader.')} loading={<p role="status">Loading original PDF…</p>} error={<p className="text-sm">Could not open this PDF.</p>}>
       <div ref={pageHost} tabIndex={-1} role="region" aria-label={`Original PDF page ${shown?.page ?? page}`} aria-busy={!shown || pending} className={`relative mx-auto w-fit ${shown ? '' : 'min-h-96'}`}>
         {total ? slots.map((slot) => <PdfPageSlot key={`${slot.page}@${slot.width}`} page={slot.page} width={slot.width} current={!shown || (slot.page === shown.page && slot.width === shown.width)} onSettled={settle} />) : <p className="p-6 text-sm">Locating the cited page…</p>}

@@ -39,9 +39,12 @@ const evidence = z.object({ id: identifier, text, source: identifier,
 })
 const message = z.object({ id: identifier, role: z.enum(['user', 'assistant']), content: text, timestamp: z.coerce.date(),
   routing_mode: z.enum(['dense', 'graph', 'hybrid', 'none']).optional(), evidence: z.array(evidence).max(10_000).optional(),
+  context_passage_count: z.number().int().nonnegative().nullable().optional(),
+  coverage_document_count: z.number().int().nonnegative().nullable().optional(),
   reflection: z.object({ verification_status: z.enum(['verified', 'skipped', 'unavailable']).optional(), needs_retrieval: z.boolean(), is_relevant: z.boolean(), is_supported: z.boolean(), is_useful: z.boolean(), reasoning: text }).optional(),
   hops: strings.optional(), cited_chunk_ids: z.array(identifier).max(10_000).optional(),
-})
+}).refine(message => message.context_passage_count == null || message.context_passage_count <= (message.evidence?.length ?? 0),
+  'Prompt passage count exceeds retrieved passages.')
 export const browserMetadataSchema = z.object({
   name: z.string().min(1).max(100).default('Imported knowledge base'),
   originals: z.array(z.object({ path: z.string().startsWith('originals/').max(500), name: z.string().min(1).max(500),

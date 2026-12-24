@@ -17,15 +17,16 @@ Public API:
 
 from __future__ import annotations
 
+from collections import deque
 import logging
 import math
 import os
 import threading
 
-from backend.retrieval.named_pdf import named_pdf
+from backend.retrieval.named_pdf import named_pdf, pdf_heading
 from backend.schemas import Chunk
 from backend.utils.models import pinned_model_path
-from backend.utils.query_intent import multi_document_source_limit
+from backend.utils.query_intent import all_documents, multi_document_source_limit
 from backend.utils.resources import (
     NATIVE_CPU_MEM_ARENA,
     ModelResourcesBusy,
@@ -42,6 +43,7 @@ _inference_lock = threading.RLock()
 _DEFAULT_MODEL = "Xenova/ms-marco-MiniLM-L-6-v2"
 # FastEmbed's default of 64 pairs exceeds a 2 GiB container at 512 tokens.
 RERANK_BATCH_SIZE = 8
+_PDF_NEAR_TIE = 0.02
 
 
 def _get_cross_encoder(model_name: str):
@@ -91,6 +93,44 @@ def _source_representatives_first(scored: list[tuple[Chunk, float]], source_limi
     return [scored[index] for index in first] + [item for index, item in enumerate(scored) if index not in chosen]
 
 
+def _balance_pdf_near_ties(scored: list[tuple[Chunk, float]]) -> list[tuple[Chunk, float]]:
+    """Let each PDF's first positive hit pass only near-tied repeats, in linear time."""
+    seen: set[str] = set()
+    repeats: deque[tuple[Chunk, float]] = deque()
+    ordered = []
+    for chunk, score in scored:
+        if score <= 0 or chunk.source_id in seen:
+            repeats.append((chunk, score))
+            continue
+        seen.add(chunk.source_id)
+        # Compare against each repeat's original four-decimal score so near
+        # ties cannot chain together and displace a clearly stronger passage.
+        ceiling = round(score + _PDF_NEAR_TIE, 4)
+        while repeats and repeats[0][1] > ceiling:
+            ordered.append(repeats.popleft())
+        ordered.append((chunk, score))
+    ordered.extend(repeats)
+    return ordered
+
+
+def _rank_sources(query: str, scored: list[tuple[Chunk, float]], config: dict) -> list[tuple[Chunk, float]]:
+    """Apply the selected source policy only to passages that passed the cutoff."""
+    strategy = config.get("pdf_ranking", "auto")
+    if not scored or strategy == "relevance":
+        return scored
+    if all_documents(query, config):
+        return _source_representatives_first(scored, len(scored))
+    if strategy == "auto" and (source_limit := multi_document_source_limit(query)):
+        return _source_representatives_first(scored, source_limit)
+    if paper := named_pdf(query, (c for c, _ in scored)):
+        # Preserve model order for equal phrase coverage within a named paper.
+        return sorted(scored, key=lambda item: paper.overlap(item[0].text) if item[0].source_id == paper.source_id else 0,
+                      reverse=True)
+    if all(getattr(c, "modality", None) == "pdf" for c, _ in scored):
+        return _balance_pdf_near_ties(scored)
+    return scored
+
+
 def _degraded(
     chunks: list[Chunk],
     exc: Exception,
@@ -129,7 +169,7 @@ def rerank(
     Args:
         query:          The original user question (not sub-questions).
         chunks:         Merged chunks from multi-hop retrieval.
-        config:         Parsed config/llm.yaml (reads reranker.model).
+        config:         Reads reranker.model and the pdf_ranking policy.
         min_relevancy:  Drop chunks whose sigmoid(logit) < this threshold.
                         0.0 keeps everything.  Meaningful range ~0.3–0.7.
         max_sources:    Maximum chunks to return.  None = no cap.
@@ -154,7 +194,8 @@ def rerank(
             ce = _get_cross_encoder(model_name)
         # The cross-encoder scores text pairs. Multiple source IDs can cite
         # identical text, and similarly sized pairs need less padding per batch.
-        texts = list(dict.fromkeys(chunk.text for chunk in chunks))
+        passages = [f"{heading}\n{c.text}" if (heading := pdf_heading(c)) else c.text for c in chunks]
+        texts = list(dict.fromkeys(passages))
         if len(texts) > RERANK_BATCH_SIZE:
             texts.sort(key=len)
         scores_by_text = {}
@@ -175,8 +216,8 @@ def rerank(
         return _degraded(chunks, exc, min_relevancy, max_sources)
 
     scored: list[tuple[Chunk, float]] = []
-    for chunk in chunks:
-        sig = scores_by_text[chunk.text]
+    for chunk, passage in zip(chunks, passages, strict=True):
+        sig = scores_by_text[passage]
         annotated = chunk.model_copy(
             update={"metadata": {**chunk.metadata, "relevancy_score": sig}}
         )
@@ -194,15 +235,7 @@ def rerank(
 
     scored.sort(key=lambda x: x[1], reverse=True)
 
-    source_limit = multi_document_source_limit(query)
-    if source_limit:
-        scored = _source_representatives_first(scored, source_limit)
-    elif paper := named_pdf(query, (c for c, _ in scored)):
-        # Within a named source, preserve model order for equal phrase coverage.
-        scored.sort(key=lambda item: paper.overlap(item[0].text) if item[0].source_id == paper.source_id else 0,
-                    reverse=True)
-
-    scored = _cap(scored, max_sources)
+    scored = _cap(_rank_sources(query, scored, config), max_sources)
 
     logger.debug(
         f"Reranker: {before} → {len(scored)} chunks "

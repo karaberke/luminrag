@@ -61,7 +61,7 @@ from backend.utils.state import (
     reconcile_graph_sources,
     run_locked,
 )
-from backend.utils.query_intent import multi_document_source_limit
+from backend.utils.query_intent import all_documents, multi_document_source_limit
 from backend.utils.uploads import (
     AUDIO_EXT,
     DERIVED_ASSET_DIRS,
@@ -534,6 +534,7 @@ def _workspace_dir(name: str) -> Path:
 class QueryRequest(BaseModel):
     query: str = Field(min_length=1, max_length=MAX_QUERY_CHARACTERS)
     routing_mode: Literal["dense", "graph", "hybrid"] | None = None
+    pdf_ranking: Literal["auto", "relevance", "balanced", "all"] = "auto"
     # None = no cap on returned chunks
     max_sources: int | None = Field(default=None, ge=1, le=1000)
     # None = 0.0 (no cutoff)
@@ -583,6 +584,10 @@ class QueryResponse(BaseModel):
     content: str
     routing_mode: str
     evidence: list[EvidenceChunkResponse]
+    context_passage_count: int | None = Field(
+        default=None, ge=0, description="Numbered passages included in the answer prompt, including partial passages.",
+    )
+    coverage_document_count: int | None = Field(default=None, ge=0)
     cited_chunk_ids: list[str] = Field(default_factory=list)
     reflection: ReflectionVerdictResponse
     hops: list[str]
@@ -1695,7 +1700,7 @@ class _QuerySnapshot:
         _require_current_revision(self.revision)
         return retrieve_for_mode(
             question, mode, self.vector_index, self.graph_builder, self.store, self.embedder, self.config,
-            source_limit=self.source_limit,
+            source_limit=self.source_limit, automatic=self.routing_mode is None,
         )
 
 
@@ -1735,7 +1740,9 @@ def _prepare_query(request: QueryRequest) -> _QuerySnapshot | QueryResponse:
             return _no_documents_response()
         routing_mode = "graph"
 
-    config = {**state.config, "query_mode": request.query_mode}
+    config = {**state.config, "query_mode": request.query_mode, "pdf_ranking": request.pdf_ranking}
+    if all_documents(q, config):
+        config["pdf_ranking"] = "all"
     if request.max_sources is not None or request.min_relevancy is not None:
         config["vector_retriever"] = {**config.get("vector_retriever", {}), "presentation_slide_context": False}
     return _QuerySnapshot(
@@ -1751,7 +1758,7 @@ def query(request: QueryRequest) -> QueryResponse:
     if isinstance(snapshot, QueryResponse):
         return snapshot
 
-    if (request.query_mode == "fast" and request.routing_mode is None
+    if (request.query_mode == "fast" and request.routing_mode is None and request.pdf_ranking == "auto"
             and request.max_sources is None and request.min_relevancy is None):
         from backend.generation.calculator import standalone_arithmetic
 
@@ -1797,7 +1804,7 @@ def query(request: QueryRequest) -> QueryResponse:
         config=snapshot.config,
     )
 
-    return run_locked(_finish_query, request, snapshot.revision, retrieval_result, gen)
+    return run_locked(_finish_query, snapshot, retrieval_result, gen)
 
 
 def _require_current_revision(revision: int) -> None:
@@ -1809,13 +1816,15 @@ def _require_current_revision(revision: int) -> None:
         )
 
 
-def _finish_query(request: QueryRequest, revision: int, result: RetrievalResult, gen: GenerationResult) -> QueryResponse:
-    _require_current_revision(revision)
+def _finish_query(snapshot: _QuerySnapshot, result: RetrievalResult, gen: GenerationResult) -> QueryResponse:
+    _require_current_revision(snapshot.revision)
 
     return QueryResponse(
         content=gen.answer,
-        routing_mode=request.routing_mode or gen.routing_mode,
+        routing_mode=snapshot.routing_mode or gen.routing_mode,
         evidence=_chunks_to_evidence(result, gen.citations),
+        context_passage_count=gen.context_passage_count,
+        coverage_document_count=snapshot.store.document_count() if snapshot.config["pdf_ranking"] == "all" else None,
         cited_chunk_ids=gen.evidence_chunk_ids,
         reflection=ReflectionVerdictResponse(**gen.reflection.model_dump()),
         hops=result.subgraph_node_keys,

@@ -23,6 +23,7 @@ from backend.schemas import ProposedQuote as _AnswerCitation
 from backend.schemas import GenerationResult, ReflectionVerdict, RetrievalResult
 from backend.self_rag.self_rag_reflector import reflect_answer
 from backend.utils.context import generation_context_chars, prepare_context
+from backend.utils.query_intent import all_documents, multi_document_source_limit
 from backend.generation.prompts import (
     CITATION_INSTRUCTIONS,
     COMPACT_ANSWER_INSTRUCTIONS as _COMPACT_ANSWER_INSTRUCTIONS,
@@ -174,7 +175,7 @@ def generate(
     cfg = {"model_role": "smart", "max_tokens": DEFAULT_GENERATION_MAX_TOKENS, **config.get("generator", {})}
     max_chars = generation_context_chars(question, config)
 
-    context = prepare_context(retrieval_result, max_chars, question=question)
+    context = prepare_context(retrieval_result, max_chars, question=question, config=config)
     context = include_figure_reading(question, context, config)
     if context.requires_sources and context.figure_source_number is None and not any(chunk.text.strip() for chunk in context.chunks):
         # Retrieval and its source filters must not silently become a general-
@@ -188,9 +189,15 @@ def generate(
                 is_useful=False, reasoning="No supporting source passage was available for a grounded answer.",
                 verification_status="skipped",
             ),
-            evidence_chunk_ids=[], citations=[],
+            evidence_chunk_ids=[], context_passage_count=0, citations=[],
         )
     prompt = _build_prompt(question, retrieval_result, max_chars, context.text)
+    if context.chunks and (all_documents(question, config) or multi_document_source_limit(question)):
+        groups: dict[str, list[str]] = {}
+        for number, chunk in enumerate(context.chunks, 1):
+            groups.setdefault(chunk.source_id, []).append(str(number))
+        prompt += "\nPassage numbers grouped by document (one document per line):\n"
+        prompt += "\n".join(", ".join(numbers) for numbers in groups.values())
     if cfg.get("citation_audit") is True and cfg.get("exercise_calculator") is True and cfg.get("bind_exercise_operands") is True:
         if note := input_note(question):
             prompt += "\n<question_frequencies>\n" + note + "\n</question_frequencies>"
@@ -264,5 +271,6 @@ def generate(
         routing_mode=retrieval_result.routing_mode,
         reflection=reflection,
         evidence_chunk_ids=cited_ids,
+        context_passage_count=None if failed else len(context.chunks),
         citations=citations,
     )

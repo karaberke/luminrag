@@ -1,4 +1,5 @@
 import { useId, type ReactNode } from 'react'
+import { MathLabel } from '../LazyRichText'
 import type { TopicExpansion, TopicNode } from './topicExpansion'
 import { PAGE_SIZE, type ExplorerPage } from './useExplorerPage'
 
@@ -28,7 +29,7 @@ export default function TopicOutline({ page, expansion, onSelect, onPage, onOpen
     return <li key={node.id}>
       <button type="button" className="topic-outline-row" onClick={() => onSelect(node)}
         aria-expanded={expandable ? !!branch : undefined} aria-controls={branch ? bodyId : undefined}>
-        <span>{node.name}</span>
+        <span><MathLabel text={node.name} /></span>
         <small>{total !== undefined ? `${total.toLocaleString()} ${total === 1 ? 'child' : 'children'}` : node.node_type}</small>
       </button>
       {branch && ownsBranch && <div id={bodyId} className="topic-branch">

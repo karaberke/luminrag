@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { GraphData, GraphNode } from '../types'
 import type { GraphTab } from '../utils/graph'
+import { MathLabel } from './LazyRichText'
 import ExplorerResults from './graph/ExplorerResults'
 import TopicOverview from './graph/TopicOverview'
 import { PAGE_SIZE, useExplorerPage, workspaceExplorer, type ExplorerSource, type ExplorerView } from './graph/useExplorerPage'
@@ -25,7 +26,7 @@ function sectionTitle(view: ExplorerView, focus?: GraphNode) {
     case 'topics': return 'Topics'
     case 'answer': return 'Concepts in this answer'
     case 'search': return view.query ? `Results for “${view.query}”` : 'All concepts'
-    default: return focus?.name ?? 'Concept'
+    default: return focus ? <MathLabel text={focus.name} /> : 'Concept'
   }
 }
 

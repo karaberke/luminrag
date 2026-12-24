@@ -17,6 +17,30 @@ def _phrases(text: str) -> set[tuple[str, str]]:
     return {(a, b) for a, b in zip(words, words[1:]) if len(a) >= 4 and len(b) >= 4}
 
 
+def pdf_heading(chunk: Chunk) -> str:
+    """Use a local heading as context, separate from the quoted passage and its offsets."""
+    title = chunk.metadata.get("section_title")
+    page = chunk.metadata.get("section_title_page")
+    if not isinstance(title, str) or page is None or page != chunk.metadata.get("page_start") or chunk.modality != "pdf":
+        return ""
+    return " ".join(title[:200].split())
+
+
+def matching_heading(query: str, headings: Iterable[tuple[str, str]], indexed: set[str]) -> str | None:
+    """Find a section named in the question even when the body uses only pronouns."""
+    phrases = _phrases(_normalize(query))
+    if not phrases:
+        return None
+    best, match = 0, None
+    for chunk_id, heading in headings:
+        if chunk_id not in indexed:
+            continue
+        overlap = len(phrases & _phrases(_normalize(heading)))
+        if overlap > best:
+            best, match = overlap, chunk_id
+    return match
+
+
 @dataclass(frozen=True)
 class NamedPDF:
     source_id: str

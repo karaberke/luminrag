@@ -36,7 +36,10 @@
   overflow-wrap: anywhere;
 }
 .explorer-body h4 { font-size: calc(.95rem * var(--reading-scale, 1)); font-weight: 600; margin-block: .8rem .2rem; }
-.explorer-focus p { font-size: calc(.95rem * var(--reading-scale, 1)); line-height: 1.5; overflow-wrap: anywhere; margin-block: .4rem; }
+.explorer-body :is(h3, h4):has(.katex) { max-width: 100%; overflow-x: auto; }
+.explorer-summary { font-size: calc(.95rem * var(--reading-scale, 1)); line-height: 1.5; overflow-wrap: anywhere; margin-block: .4rem; }
+.explorer-summary > * + * { margin-top: .4rem; }
+.explorer-summary :is(pre, .katex-display) { max-width: 100%; overflow-x: auto; }
 .explorer-link { font-size: .85rem; min-height: 2.5rem; color: var(--moss); }
 .explorer-link:hover, .explorer-search button:hover { text-decoration: underline; }
 .explorer-focus .explorer-link + .explorer-link { margin-inline-start: 1rem; }
@@ -56,7 +59,7 @@
   text-align: start;
 }
 .explorer-list li > button:hover { color: var(--moss); }
-.explorer-list li > button span { min-width: 0; overflow-wrap: anywhere; }
+.explorer-list li > button > span { min-width: 0; overflow-wrap: anywhere; overflow-x: auto; }
 .explorer-list small { flex: none; color: var(--muted-ink); font-size: .8125rem; }
 .explorer-pages { justify-content: space-between; }
 .explorer-pages :last-child { margin-inline-start: auto; }

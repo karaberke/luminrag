@@ -114,6 +114,8 @@ export interface Message {
   content: string
   routing_mode?: RoutingMode
   evidence?: EvidenceChunk[]
+  context_passage_count?: number | null
+  coverage_document_count?: number | null
   cited_chunk_ids?: string[]
   reflection?: ReflectionVerdict
   hops?: string[]

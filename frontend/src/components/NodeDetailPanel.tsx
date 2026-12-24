@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react'
 import type { GraphNode, GraphEdge, EvidenceChunk } from '../types'
 import { useTheme } from '../theme'
-import RichText from './LazyRichText'
+import RichText, { MathLabel } from './LazyRichText'
 import { evidenceWithContext, openSourceEvidence, sourceDisplayName, sourceLocation } from '../utils/source'
 import { errorMessage, resolveAssetUrl } from '../utils/api'
 
@@ -160,7 +160,7 @@ export default function NodeDetailPanel({
           ) : (
             <div className="flex items-center gap-2 flex-wrap">
               <h3 className="font-semibold text-base">
-                {node.name}
+                <MathLabel text={node.name} />
               </h3>
               <span className="text-xs text-[var(--muted-ink)]">
                 {node.node_type}
@@ -341,7 +341,7 @@ export default function NodeDetailPanel({
                   : 'bg-violet-50 text-violet-700 border-violet-200'
               }`}
             >
-              {term}
+              <MathLabel text={term} />
             </span>
           ))}
         </div>
@@ -454,7 +454,7 @@ export default function NodeDetailPanel({
             return <div key={e.id} className={`flex items-center gap-2 text-xs group ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
               <span className="shrink-0">{hierarchy ? `${hierarchy}:` : '—'}</span>
               <span className={`font-medium truncate ${isDark ? 'text-slate-300' : 'text-slate-700'}`} title={nodeMap[otherId]?.name ?? otherId}>
-                {nodeMap[otherId]?.name ?? otherId}
+                <MathLabel text={nodeMap[otherId]?.name ?? otherId} />
               </span>
               {editMode && (
                 <button

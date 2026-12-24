@@ -20,6 +20,15 @@ interface Props {
   exampleSource?: (index: number) => ExampleSourceAction
 }
 
+function documentCoverage({ evidence = [], context_passage_count: count, coverage_document_count: total }: Props['message']) {
+  if (total == null || count == null || count > evidence.length) return null
+  const reached = new Set(evidence.slice(0, count).map(chunk => chunk.source)).size
+  if (reached > total) return null
+  if (!total) return 'No eligible documents.'
+  const label = `${reached} of ${total} document${total === 1 ? '' : 's'} reached the model.`
+  return reached < total ? label + ' The answer may miss findings from documents left out.' : label
+}
+
 export default function MessageBubble({ message, onViewGraph, exampleSource }: Props) {
   const [showEvidence, setShowEvidence] = useState(false)
   const [expandedChips, setExpandedChips] = useState<Set<number>>(() => new Set())
@@ -28,6 +37,10 @@ export default function MessageBubble({ message, onViewGraph, exampleSource }: P
 
   const { text, indices: cited } = answerCitations(message)
   const evidence = message.evidence ?? []
+  const coverage = !exampleSource && documentCoverage(message)
+  const passageLabel = !exampleSource && message.context_passage_count != null
+    ? `${evidence.length} retrieved · ${message.context_passage_count} sent to model`
+    : `${evidence.length} ${exampleSource ? 'prepared' : 'retrieved'} passage${evidence.length === 1 ? '' : 's'}`
   const hops = message.hops?.length ?? 0
   const openCitation = (index: number) => {
     if (exampleSource) exampleSource(index).open()
@@ -49,11 +62,12 @@ export default function MessageBubble({ message, onViewGraph, exampleSource }: P
       </div>
 
       <div className="answer-tools">
+        {coverage && <p className="answer-coverage">{coverage}</p>}
         {evidence.length > 0 && (
           <button type="button" className="answer-evidence-toggle" aria-expanded={showEvidence}
             aria-controls={evidenceId} onClick={() => setShowEvidence(value => !value)}>
             <span aria-hidden="true">{showEvidence ? '▾' : '▸'}</span>
-            {evidence.length} {exampleSource ? 'prepared' : 'retrieved'} passage{evidence.length !== 1 && 's'} · {cited.size} cited
+            {passageLabel} · {cited.size} cited
           </button>
         )}
         {onViewGraph && (

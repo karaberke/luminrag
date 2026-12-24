@@ -42,6 +42,21 @@ _CITE_RE = re.compile(r"\bcit(?:e|es|ed|ing|ation|ations)\b")
 
 _PAIR_WORDS = frozenset({"both", "two", "2"})
 _THREE_WORDS = frozenset({"three", "3"})
+_ALL_DOCUMENTS = re.compile(
+    r"\b(?:all|every)\s+(?:of\s+)?(?:(?:my|the|these|those|our|your|uploaded|provided|selected|\d+|"
+    r"two|three|four|five|six|seven|eight|nine|ten)\s+){0,3}(?:"
+    + _CONTAINERS + "|" + _SINGULAR + r"|sources?\b(?!\s+of\b))\b"
+)
+
+
+def requests_all_documents(question: str | None) -> bool:
+    q = (question or "")[:_MAX_QUESTION_CHARS].lower()
+    return bool(_ALL_DOCUMENTS.search(q) and (_COMPARE_RE.search(q) or _CITE_RE.search(q)))
+
+
+def all_documents(question: str | None, config: dict) -> bool:
+    ranking = config.get("pdf_ranking", "auto")
+    return ranking == "all" or (ranking == "auto" and requests_all_documents(question))
 
 
 def multi_document_source_limit(question: str | None) -> int:

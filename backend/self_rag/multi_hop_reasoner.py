@@ -21,12 +21,13 @@ from pydantic import BaseModel, Field
 
 from backend.llm import structured
 from backend.retrieval.embedder import query_embedding
+from backend.retrieval.named_pdf import match_pdf_title
 from backend.schemas import Chunk, GraphTriple, RetrievalResult
 from backend.retrieval.query_router import route_query
 from backend.retrieval.vector_retriever import retrieve_dense
 from backend.retrieval.graph_retriever import retrieve_graph
 from backend.self_rag.self_rag_reflector import reflect_retrieval
-from backend.utils.query_intent import multi_document_source_limit
+from backend.utils.query_intent import all_documents, multi_document_source_limit
 
 logger = logging.getLogger(__name__)
 
@@ -178,8 +179,16 @@ def retrieve_for_mode(
     config: dict,
     *,
     source_limit: int | None = None,
+    automatic: bool = False,
 ) -> RetrievalResult:
     """Dispatch retrieval independently of the decomposition and reflection LLM calls."""
+    if automatic and mode in {"graph", "hybrid"} and vector_index is not None:
+        if graph_builder is None or not graph_builder.graph:
+            mode = "dense"
+        elif store.has_pdf():
+            # Keep an explicit paper scoped before either branch can add other files.
+            scoped = not source_limit and not all_documents(sub_question, config)
+            mode = "dense" if scoped and match_pdf_title(sub_question, store.source_filenames()) else "hybrid"
     if mode == "hybrid":
         return _retrieve_hybrid(sub_question, vector_index, graph_builder, store, embedder, config,
                                 source_limit=source_limit)
@@ -200,10 +209,13 @@ def reason(
     retrieve_callback: Callable[[str, str], RetrievalResult] | None = None,
 ) -> RetrievalResult:
     """Run the reasoner with an existing collection of retrieval resources."""
+    if all_documents(question, config):
+        config = {**config, "pdf_ranking": "all"}
     if retrieve_callback is None:
         retrieve_callback = partial(
             retrieve_for_mode, vector_index=vector_index, graph_builder=graph_builder,
             store=store, embedder=embedder, config=config, source_limit=multi_document_source_limit(question) or None,
+            automatic=force_routing_mode is None,
         )
     return reason_with_retrieval(question, config, retrieve_callback, force_routing_mode)
 
@@ -220,7 +232,7 @@ def reason_with_retrieval(
     logger.debug(f"Decomposed '{question}' → {len(sub_questions)} sub-questions")
     # Decomposition can remove the words that make a comparison use hybrid retrieval.
     mode_for_all = force_routing_mode
-    if mode_for_all is None and multi_document_source_limit(question):
+    if mode_for_all is None and (multi_document_source_limit(question) or all_documents(question, config)):
         mode_for_all = "hybrid"
 
     results: list[RetrievalResult] = []

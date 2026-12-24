@@ -8,7 +8,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react'
 import type { QueryRoutingMode } from '../types'
-import type { QuerySettings } from '../utils/query'
+import type { PdfRanking, QuerySettings } from '../utils/query'
 import './controls.css'
 
 export type RoutingMode = QueryRoutingMode
@@ -25,6 +25,13 @@ const ROUTING_LABELS: Record<RoutingMode, string> = {
   dense: 'Dense',
   graph: 'Graph',
   hybrid: 'Hybrid',
+}
+
+const PDF_RANKING: Record<PdfRanking, { label: string; description: string }> = {
+  auto: { label: 'Auto', description: 'Favors other papers for close matches or when you ask to compare.' },
+  relevance: { label: 'Relevance', description: 'Picks the highest-scoring passages, even from the same paper.' },
+  balanced: { label: 'Balanced', description: 'Favors passages from different papers when scores are close.' },
+  all: { label: 'All documents', description: 'Tries to include one passage per document within the limits.' },
 }
 
 const ANSWER_MODES = [
@@ -47,9 +54,10 @@ export default function QueryInput({
   const baseId = useId()
   const optionsPanelId = baseId + '-options'
   const routingId = baseId + '-routing'
+  const pdfRankingId = baseId + '-pdf-ranking'
   const relevancyId = baseId + '-relevancy'
   const maxSourcesId = baseId + '-max-sources'
-  const { routingMode, queryMode, maxSources } = options
+  const { routingMode, queryMode, pdfRanking = 'auto', maxSources } = options
   const relevancyPercent = Math.round((options.minRelevancy ?? 0) * 100)
   const relevancyLabel = relevancyPercent === 0 ? 'Off' : relevancyPercent + '%'
 
@@ -150,7 +158,7 @@ export default function QueryInput({
     label: 'Max ' + maxSources + (maxSources === 1 ? ' source' : ' sources'),
     remove: () => onOptionsChange({ ...options, maxSources: undefined }),
   })
-  const hasActiveOptions = activeChips.length > 0
+  const hasActiveOptions = activeChips.length > 0 || pdfRanking !== 'auto'
 
   return (
     <form
@@ -172,7 +180,7 @@ export default function QueryInput({
           aria-keyshortcuts="Enter"
         />
 
-        {hasActiveOptions && (
+        {activeChips.length > 0 && (
           <div className="reader-chips" role="group" aria-label="Active query options">
             {activeChips.map((chip) => (
               <button
@@ -234,6 +242,16 @@ export default function QueryInput({
                       onChange={(event) => onOptionsChange({ ...options, routingMode: event.target.value as RoutingMode })}>
                       {Object.entries(ROUTING_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
                     </select>
+                  </div>
+                  <div className="reader-options-row reader-options-row--ranking">
+                    <label htmlFor={pdfRankingId}>PDF ranking</label>
+                    <select id={pdfRankingId} className="reader-select" value={pdfRanking} aria-describedby={pdfRankingId + '-hint'}
+                      onChange={(event) => onOptionsChange({ ...options, pdfRanking: event.currentTarget.value as PdfRanking })}>
+                      {Object.entries(PDF_RANKING).map(([value, { label }]) => <option key={value} value={value}>{label}</option>)}
+                    </select>
+                    <span id={pdfRankingId + '-hint'} className="reader-options-hint" aria-live="polite">
+                      {PDF_RANKING[pdfRanking].description}
+                    </span>
                   </div>
                   <div className="reader-options-row reader-options-row--range">
                     <div className="reader-options-range-head">

@@ -29,6 +29,25 @@ The default embedding model is `BAAI/bge-small-en-v1.5`. To use the local Englis
 
 Answer generation returns Markdown and supporting quotes in the same provider call. Each quote is checked against its numbered source passage before it can become a highlight. Invalid or missing quotes fall back to the source passage. PDF page offsets and slide metadata carry the location through retrieval, saved chat and document previews. React-PDF/PDF.js and docx-preview render originals lazily on the device. Word previews use a script-disabled frame, restricted resource policy and bounded archive validation.
 
+### Finding a passage across papers
+
+Hosted ingestion rejects PDFs longer than 500 pages. Search can find a passage on any indexed page. The default graph pass collects up to 80 passages, alternating among equally specific concepts. With PDFs and an index available, automatic graph questions also search the text. A uniquely named paper can use a scoped text search. Choosing Graph manually keeps retrieval within the graph.
+
+The text search combines vector similarity with local SQLite BM25 matches using reciprocal rank fusion. It normally sends five candidates to the reranker. A matching section heading can reserve one of those places. The heading stays separate from quoted text and its offsets. Set `vector_retriever.pdf_keyword_search` to `false` to disable BM25. The disposable keyword index falls back to vector search when SQLite lacks FTS5 or the 64 MiB indexing limit is exceeded.
+
+Choose **Options → PDF ranking** or set `pdf_ranking` on a query. Ranking applies after the minimum relevance filter and before the passage cap.
+
+| Choice | Value | Selection |
+| --- | --- | --- |
+| Auto | `auto` | Balances close PDF matches and gives priority to distinct documents for comparisons. Requests to compare or summarize all documents use All documents. |
+| Relevance | `relevance` | Uses the reranker’s score order even if the same document appears repeatedly. |
+| Balanced | `balanced` | Keeps the leader and lets a new PDF pass a repeated one when the scores differ by at most 0.02. |
+| All documents | `all` | Looks for one passage from each document before filling spare slots. A search with a vector index can include files that lack graph links. |
+
+All documents uses the multi-document budget and shows how many files contributed text. It searches the ranked index and takes up to `graph_retriever.max_chunks` candidates from that branch before merging with any graph results. A relevance threshold, an explicit passage cap, graph-only retrieval or limited space can leave documents out. Each new document needs space for at least 100 characters of its first passage, or the full passage if shorter. Short collections that fit can contribute every retrieved passage.
+
+The concept list renders equations. When the interactive renderer cannot load, the explorer draws a simpler map of the current page. **View in source** opens the cited PDF page with the saved passage collapsed when the original is available. Repeated or ambiguous quotes retain the reported page range unless the surrounding passage resolves the location.
+
 Fast answers carry `verification_status: skipped`; failed verification calls carry
 `unavailable`. Neither displays positive verification badges. Thorough mode
 withholds an answer when its source check reports unsupported factual claims.
@@ -159,7 +178,7 @@ and [Cloud structured-output limitation](https://docs.ollama.com/capabilities/st
 
 - `GET /api/llm/models` returns the selected provider’s model IDs and available capability metadata. Pass `X-LLM-Provider` and, for Anthropic or OpenAI, `X-LLM-Key`. Hosted callers also supply `X-Workspace-Id`. OpenRouter uses its public catalog directly.
 - `GET /api/health`, `GET /api/ready`: public capabilities/readiness.
-- `POST /api/query` returns all retrieved passages in `evidence`. Its `cited_chunk_ids` lists the passages cited in the answer that were included in the model context.
+- `POST /api/query` returns ranked passages in `evidence`. The optional `context_passage_count` counts the prefix sent to the model, including a partial last passage. `cited_chunk_ids` identifies cited passages in that prefix. All-document requests also return `coverage_document_count`, the number of eligible documents in the workspace.
 - `GET /api/workspace/status` reports `loaded` and `version`. Self-hosted servers also report `workspace_id`, which is null until a browser first backs up or imports the workspace.
 - `POST /api/workspace/import` accepts a multipart `.lumin` file or `empty=true`. A browser switching a self-hosted server to another course sends the outgoing backup’s `previous_workspace_id` and `previous_version`. A changed owner or revision returns HTTP 409.
 - `GET /api/workspace/export` returns a portable compute bundle. Self-hosted requests carrying an inactive `X-Workspace-Id` receive HTTP 409.

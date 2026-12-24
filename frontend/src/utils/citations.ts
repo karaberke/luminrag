@@ -7,7 +7,7 @@ const vectorPrefix = /(?:\b(?:vector|array|tuple|coordinates|query code|latent c
 const fencedCode = /^ {0,3}(?<fence>`{3,}|~{3,})(?![`~])[^\n]*\n[\s\S]*?(?:^ {0,3}\k<fence>[`~]*[ \t]*$|(?![\s\S]))/
 const inlineCode = /(?<![\\`])(?<ticks>`+)(?!`)[\s\S]*?(?<!`)\k<ticks>(?!`)/
 const math = /(?<!\\)\$\$[^$]*\$\$|(?<!\\)\$(?:\\.|[^$\\\n])+\$|\\\((?:[^\\]|\\(?![()]))*\\\)|\\\[(?:[^\\]|\\(?![[\]]))*\\\]/
-const literalPattern = new RegExp([fencedCode, inlineCode, math].map(pattern => pattern.source).join('|'), 'gm')
+export const markdownLiterals = new RegExp([fencedCode, inlineCode, math].map(pattern => pattern.source).join('|'), 'gm')
 
 /** Older saved answers contain only numbered references and their ordered evidence. */
 export function answerCitations({ content, evidence = [], cited_chunk_ids }: Pick<Message, 'content' | 'evidence' | 'cited_chunk_ids'>) {
@@ -15,7 +15,7 @@ export function answerCitations({ content, evidence = [], cited_chunk_ids }: Pic
   const indices = new Set<number>()
   if (!evidence.length || !content.includes('[')) return { text: content, indices }
 
-  const literals = content.matchAll(literalPattern)
+  const literals = content.matchAll(markdownLiterals)
   let literal = literals.next().value
   let adjacentMarkerEnd = -1
   const text = content.replace(markerPattern, (marker, numbers: string, offset: number) => {

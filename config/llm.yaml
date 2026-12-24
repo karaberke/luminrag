@@ -25,6 +25,8 @@ pdf_processor:
 vector_retriever:
   model: BAAI/bge-small-en-v1.5    # Self-host alternative: intfloat/e5-small-v2. Rebuild the image after changing.
   top_k: 5
+  # Fuse PDF keyword and semantic matches before reranking.
+  pdf_keyword_search: true
   # On PPTX-only workspaces, ordinary five-passage dense searches can blend in SQLite
   # keyword matches. Figure, table, slide, and multi-document lookups keep their usual path.
   # Opt in to compare on your courses. Extra retrieval hits can still hurt answer grounding.

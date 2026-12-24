@@ -181,7 +181,7 @@ def reflect_retrieval(
     cfg = config.get("self_rag", {})
     max_chars = cfg.get("max_context_chars", 2000)
 
-    context = _format_context(retrieval_result, max_chars, question=question)
+    context = _format_context(retrieval_result, max_chars, question=question, config=config)
     prompt = _RETRIEVAL_PROMPT.format(question=question, context=context)
 
     try:
@@ -222,7 +222,7 @@ def reflect_answer(
     cfg = config.get("self_rag", {})
     context = retrieval_result
     if isinstance(context, RetrievalResult):
-        context = prepare_context(context, generation_context_chars(question, config), question=question)
+        context = prepare_context(context, generation_context_chars(question, config), question=question, config=config)
     support_criterion = (
         "For this ordinary conversation, assess factual accuracy using general knowledge. No course-source citation is required."
         if not context.requires_sources else

@@ -4,14 +4,14 @@ import re
 from backend.db.document_store import DocumentStore
 from backend.schemas import RetrievalResult
 from backend.utils.context import context_chunks, generation_context_chars
-from backend.utils.query_intent import multi_document_source_limit
+from backend.utils.query_intent import all_documents, multi_document_source_limit
 
 
 def use_slide_context(query: str, config: dict) -> bool:
     settings = config.get("vector_retriever", {})
     return (config.get("query_mode") == "fast" and settings.get("presentation_slide_context") is True
             and settings.get("top_k", 5) == 5 and not re.search(r"\bslide\s*#?\s*\d", query, re.I)
-            and not multi_document_source_limit(query))
+            and not multi_document_source_limit(query) and not all_documents(query, config))
 
 
 def expand_ranked_slides(result: RetrievalResult, store: DocumentStore, query: str, config: dict) -> RetrievalResult:
@@ -49,5 +49,5 @@ def expand_ranked_slides(result: RetrievalResult, store: DocumentStore, query: s
         if text_size >= budget:
             break
     expanded = result.model_copy(update={"chunks": list(ordered.values())})
-    visible = context_chunks(expanded, budget, question=query)
+    visible = context_chunks(expanded, budget, question=query, config=config)
     return result.model_copy(update={"chunks": [ordered[c.id] for c in visible]})

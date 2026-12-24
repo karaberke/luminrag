@@ -24,6 +24,9 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections import defaultdict
+from collections.abc import Iterable
+from itertools import zip_longest
 from weakref import WeakKeyDictionary
 
 import networkx as nx
@@ -488,23 +491,19 @@ def retrieve_graph(
         for node_key in anchors:
             add_ids(node_evidence_refs(graph, node_key, share))
 
-    # Specific content and relationship evidence should not be crowded out by
-    # broad topics whose source_ids may cover the entire corpus.
-    priority = {"content": 0, "subtopic": 1, "topic": 2, "chunk_ref": 3}
-    added_relation_ids = False
-    for node_key in sorted(subgraph_nodes, key=lambda key: (priority.get(graph.nodes[key].get("node_type"), 3), key)):
-        attrs = graph.nodes[node_key]
-        if attrs.get("node_type") != "content" and not added_relation_ids:
-            for _, _, data in subgraph_edges:
-                add_ids(data.get("source_chunk_ids") or [])
-            added_relation_ids = True
-        if attrs.get("node_type") == "chunk_ref":
-            add_ids([node_key])
-        else:
-            add_ids(iter_evidence_refs(graph, node_key))
-    if not added_relation_ids:
-        for _, _, data in subgraph_edges:
-            add_ids(data.get("source_chunk_ids") or [])
+    # Give each equally specific node a turn before taking its next passage.
+    # A single broad evidence list must not exhaust the cap ahead of the anchors.
+    priority = {"content": 0, "subtopic": 2, "topic": 3}
+    ordered = [*anchors, *sorted(subgraph_nodes.difference(anchors))]
+    groups: dict[int, list[Iterable[str]]] = defaultdict(list)
+    for key in ordered:
+        kind = graph.nodes[key].get("node_type")
+        groups[priority.get(kind, 4)].append([key] if kind == "chunk_ref" else iter_evidence_refs(graph, key))
+    groups[1] = [data["source_chunk_ids"] for _, _, data in subgraph_edges if data.get("source_chunk_ids")]
+    for level in sorted(groups):
+        if len(all_chunk_ids) >= max_chunks:
+            break
+        add_ids(cid for row in zip_longest(*groups[level]) for cid in row if cid is not None)
 
     chunks = [chunk.model_copy(update={"metadata": {**chunk.metadata, "retrieval_source": "graph"}})
               for chunk in store.get_chunks_by_ids(all_chunk_ids) if not chunk.hidden_picture]
@@ -517,5 +516,5 @@ def retrieve_graph(
         chunks=chunks,
         subgraph=triples,
         routing_mode="graph",
-        subgraph_node_keys=list(subgraph_nodes),
+        subgraph_node_keys=ordered,
     )

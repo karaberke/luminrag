@@ -153,6 +153,9 @@
 }
 .reader-options-row { justify-content: space-between; padding: 10px 0; font-size: 13px; }
 .reader-options-row + .reader-options-row { border-top: 1px solid var(--line); }
+.reader-options-row--ranking { flex-wrap: wrap; gap: 5px 4px; }
+.reader-options-row--ranking .reader-select { width: auto; max-width: 100%; }
+.reader-options-hint { flex-basis: 100%; font-size: 12px; line-height: 1.45; color: var(--muted-ink); }
 .reader-options-row--range { flex-direction: column; align-items: stretch; }
 .reader-options-range-head { justify-content: space-between; }
 .reader-options-value { color: var(--muted-ink); font-variant-numeric: tabular-nums; }

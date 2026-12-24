@@ -84,6 +84,7 @@ class DocumentStore:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._presentation_keywords: PresentationKeywords | None = None
+        self._pdf_keywords = None
         self._conn = sqlite3.connect(str(self._path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL;")  # safe concurrent reads
@@ -289,8 +290,17 @@ class DocumentStore:
         return passages
 
     def _clear_keywords(self) -> None:
+        if self._pdf_keywords is not None:
+            self._pdf_keywords.clear()
         if self._presentation_keywords is not None:
             self._presentation_keywords.clear()
+
+    def pdf_keyword_ids(self, rows: list[str], query: str, limit: int, source_id: str | None = None) -> list[str]:
+        from backend.retrieval.pdf_keywords import PDFKeywords
+        with self._lock:
+            if self._pdf_keywords is None:
+                self._pdf_keywords = PDFKeywords()
+            return self._pdf_keywords.search(self._conn, rows, query, limit, source_id)
 
     def presentation_keyword_ids(self, rows: list[str], expression: str, limit: int) -> list[str]:
         with self._lock:
@@ -326,6 +336,29 @@ class DocumentStore:
             return {row[0] for row in self._conn.execute(
                 "SELECT chunk_id FROM chunks WHERE source_id = ? AND modality = 'pdf'", (source_id,)
             )}
+
+    def has_pdf(self) -> bool:
+        with self._lock:
+            return self._conn.execute("SELECT 1 FROM chunks WHERE modality = 'pdf' LIMIT 1").fetchone() is not None
+
+    def visible_chunk_sources(self) -> dict[str, str]:
+        with self._lock:
+            return dict(self._conn.execute(f"SELECT chunk_id, source_id FROM chunks WHERE {VISIBLE_PASSAGE}"))
+
+    def document_count(self) -> int:
+        with self._lock:
+            return self._conn.execute(f"SELECT count(DISTINCT source_id) FROM chunks WHERE {VISIBLE_PASSAGE}").fetchone()[0]
+
+    def pdf_section_starts(self, source_id: str | None = None) -> list[tuple[str, str]]:
+        """Only the heading's own page, not every split that inherits the same title."""
+        with self._lock:
+            return [(key, title) for key, title in self._conn.execute(
+                "SELECT chunk_id, substr(json_extract(metadata, '$.section_title'), 1, 200) "
+                "FROM chunks WHERE modality = 'pdf' AND (? IS NULL OR source_id = ?) "
+                "AND json_extract(metadata, '$.section_title_page') = json_extract(metadata, '$.page_start') "
+                "AND json_type(metadata, '$.section_title') = 'text' ORDER BY rowid",
+                (source_id, source_id),
+            )]
 
     def chunks_on_slide(self, source_id: str, slide: int, limit: int) -> list[Chunk]:
         with self._lock:

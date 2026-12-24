@@ -48,12 +48,29 @@ export function findSourceTextRange(text: string, quote: string, context?: strin
   return start < 0 ? null : { start: source.starts[start], end: source.ends[start + needle.length - 1] }
 }
 
+/** A second occurrence rules out a unique match even when both are on the same page. */
+function uniqueMatchPage(pages: Array<{ page: number; text: string }>, needle: string): number | null {
+  let match: number | null = null
+  for (const { page, text } of pages) {
+    const start = text.indexOf(needle)
+    if (start < 0) continue
+    if (match !== null || text.indexOf(needle, start + 1) >= 0) return null
+    match = page
+  }
+  return match
+}
+
 /** Older page ranges must not turn the first repeated sentence into an invented exact page. */
 export function resolveSourceQuotePage(pages: Array<{ page: number; text: string }>, quote: string, passage: string): number | null {
-  const candidates = pages.filter(({ text }) => findSourceTextRange(text, quote, passage))
-  if (candidates.length === 1) return candidates[0].page
-  const contextual = candidates.filter(({ text }) => findSourceTextRange(text, passage))
-  return contextual.length === 1 ? contextual[0].page : null
+  const needle = normalizeWithOffsets(quote).text
+  if (!needle) return null
+  const normalized = pages.map(({ page, text }) => ({ page, text: normalizeWithOffsets(text).text }))
+  const exact = uniqueMatchPage(normalized, needle)
+  if (exact !== null) return exact
+  const context = normalizeWithOffsets(passage).text
+  const within = context.indexOf(needle)
+  if (context === needle || within < 0 || context.indexOf(needle, within + 1) >= 0) return null
+  return uniqueMatchPage(normalized, context)
 }
 
 /** Mark only text nodes, never HTML strings. Supports PDF text spans and styled Word runs. */

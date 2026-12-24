@@ -107,4 +107,5 @@ class GenerationResult(BaseModel):
     routing_mode: RoutingMode
     reflection: ReflectionVerdict
     evidence_chunk_ids: list[str]  # chunk ids cited in the answer
+    context_passage_count: int | None = Field(default=None, ge=0)
     citations: list[CitationSpan] = Field(default_factory=list)

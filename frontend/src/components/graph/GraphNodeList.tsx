@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react'
 import type { GraphNode } from '../../types'
+import { MathLabel } from '../LazyRichText'
 
 interface Props {
   nodes: GraphNode[]
@@ -27,7 +28,7 @@ export default function GraphNodeList({ nodes, selectedId, connectFrom, onChoose
     <div className="graph-browser-results">
       <ul>{matches.slice(0, limit).map((node) => <li key={node.id}>
         <button type="button" aria-current={selectedId === node.id || undefined} onClick={() => onChoose(node)}>
-          <span>{node.name}</span><small>{node.node_type}</small>
+          <span><MathLabel text={node.name} /></span><small>{node.node_type}</small>
         </button>
       </li>)}</ul>
       {matches.length === 0 && <p role="status">No matching nodes.</p>}

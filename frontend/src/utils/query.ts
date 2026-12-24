@@ -1,9 +1,12 @@
 import type { Message, QueryRoutingMode } from '../types'
 import { apiJson } from './api'
 
+export type PdfRanking = 'auto' | 'relevance' | 'balanced' | 'all'
+
 export interface QuerySettings {
   routingMode: QueryRoutingMode
   queryMode: 'fast' | 'thorough'
+  pdfRanking?: PdfRanking
   maxSources?: number
   minRelevancy?: number
 }
@@ -16,6 +19,7 @@ export const DEFAULT_QUERY_SETTINGS: Readonly<QuerySettings> = Object.freeze({ r
 export function queryWorkspace(query: string, options: QueryOptions): Promise<Omit<Message, 'id' | 'timestamp'>> {
   const body: Record<string, string | number> = { query, query_mode: options.queryMode }
   if (options.routingMode !== 'auto') body.routing_mode = options.routingMode
+  if (options.pdfRanking && options.pdfRanking !== 'auto') body.pdf_ranking = options.pdfRanking
   if (options.maxSources !== undefined) body.max_sources = options.maxSources
   if (options.minRelevancy !== undefined && options.minRelevancy > 0) body.min_relevancy = options.minRelevancy
   return apiJson('/api/query', { method: 'POST', json: body, signal: options.signal })
