@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
+from itertools import accumulate
 from pathlib import Path
 
 from backend.graph.graph_builder import ApplyResult, GraphBuilder
@@ -105,7 +106,8 @@ def _apply_model_concepts(
     from backend.graph.chunk_extractor import extract_batch_concepts, extract_document_concepts
     from backend.graph._llm import SynonymResolver
     from backend.graph.semantic_linker import link_graph_changes, snapshot_linkable_texts
-    from backend.utils.chunking import graph_document_batches, graph_passage_batches
+    from backend.llm import OutputTokenLimitError
+    from backend.utils.chunking import graph_context_views, graph_document_batches, graph_passage_batches
 
     graph = graph_builder.graph
     previous_linkable_texts = snapshot_linkable_texts(graph)
@@ -177,12 +179,32 @@ def _apply_model_concepts(
             all_chunks, max_chars=extraction_cfg.get("max_batch_chars", 32000),
             max_passages=extraction_cfg.get("max_batch_passages", 64),
         )
+
+        def extract(chunks: list[Chunk]):
+            return extract_document_concepts(chunks, config, topic_resolver, sub_resolver, content_resolver)
+
+        def extract_section(chunks: list[Chunk]):
+            try:
+                return [extract(chunks)]
+            except OutputTokenLimitError:
+                views = graph_context_views(chunks)
+                if len(views) < 2:
+                    raise
+
+            # Split once near the character midpoint, keeping slide text and notes together.
+            # Run the halves serially in the existing cancellation scope, without recursion.
+            ends = list(accumulate(sum(len(chunk.text) for chunk in view) for view in views))
+            split = min(range(1, len(views)), key=lambda i: abs(2 * ends[i - 1] - ends[-1]))
+            cut = sum(len(view) for view in views[:split])
+            logger.info("Graph extraction reached its output limit. Splitting this section into two requests.")
+            return map_bounded(extract, [chunks[:cut], chunks[cut:]], max_workers=1)
+
         completed("Building concepts", 0, len(passage_batches), "document sections")
-        batches = map_bounded(
-            lambda chunks: extract_document_concepts(chunks, config, topic_resolver, sub_resolver, content_resolver),
-            passage_batches, max_workers=workers,
+        sections = map_bounded(
+            extract_section, passage_batches, max_workers=workers,
             on_completed=lambda count, total: completed("Building concepts", count, total, "document sections"),
         )
+        batches = [batch for section in sections for batch in section]
         topic_proposals = [proposal for batch in batches for proposal in batch.topics]
         subtopic_proposals = [proposal for batch in batches for proposal in batch.subtopics]
         content_proposals = [proposal for batch in batches for proposal in batch.contents]

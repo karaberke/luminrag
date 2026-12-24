@@ -32,7 +32,9 @@ from backend.credentials import is_hosted
 from backend.native import top_k_rows
 from backend.retrieval.embedder import PINNED_EMBEDDING_MODELS, Embedder, query_embedding
 from backend.retrieval.named_pdf import NamedPDF, match_pdf_title, matching_heading
+from backend.retrieval.pdf_evidence import supporting_passages
 from backend.retrieval.pdf_keywords import keyword_expression
+from backend.retrieval.pdf_sections import find_section
 from backend.retrieval.slide_context import use_slide_context
 from backend.schemas import Chunk, RetrievalResult
 from backend.utils.query_intent import all_documents, is_figure_question, multi_document_source_limit
@@ -246,6 +248,12 @@ class VectorIndex:
     def pdf_keyword_ids(self, store: DocumentStore, query: str, limit: int, source_id: str | None) -> list[str]:
         return store.pdf_keyword_ids(self._chunk_ids, query, limit, source_id)
 
+    def pdf_section(self, store: DocumentStore, query: str, source_id: str | None) -> str | None:
+        return find_section(query, store, self._chunk_ids, source_id)
+
+    def correct_pdf_query(self, store: DocumentStore, query: str) -> str:
+        return store.correct_pdf_query(self._chunk_ids, query)
+
     def add_complementary_slides(self, query: str, store: DocumentStore, chunks: list[Chunk]) -> list[Chunk]:
         # Reserve two of the existing twelve cross-encoder candidates. Translation, OCR and
         # notes remain the original indexed passages, with their original citation identifiers.
@@ -388,7 +396,11 @@ def retrieve_dense(
         else:
             hits = index.search(query, limit) if query_vector is None else index.search(query, limit, query_vector=query_vector)
         ids = [cid for cid, _ in hits]
-        slots = limit if coverage or slide_search else top_k
+        auto_pdf = (search_pdf and settings.get("pdf_keyword_search") is True
+                    and config.get("pdf_ranking", "auto") == "auto"
+                    and not coverage and not multi_document_source_limit(query))
+        matches = supporting_passages(query, index, store, ids, source_id) if auto_pdf else {}
+        slots = limit if coverage or slide_search or (auto_pdf and top_k == 5) else top_k
         if keywords:
             ids = _fuse_rankings(ids, keywords, slots)
         else:
@@ -413,6 +425,10 @@ def retrieve_dense(
             chunks = index.add_complementary_slides(query, store, chunks)
         if paper and top_k > 0:
             chunks = _include_named_pdf_match(paper, chunks, index, store)
+        if matches:
+            priority = store.get_chunks_by_ids(list(matches)[:slots])
+            chunks = [c.model_copy(update={"pdf_match": matches[c.id]})
+                      for c in priority] + [c for c in chunks if c.id not in matches][:slots - len(priority)]
 
     chunks = [chunk.model_copy(update={"metadata": {**chunk.metadata, "retrieval_source": "dense", "dense_rank": rank}})
               for rank, chunk in enumerate(chunks, 1)]

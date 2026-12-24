@@ -65,6 +65,10 @@ class LLMError(RuntimeError):
     """A sanitized transport failure, safe to return or log without a key."""
 
 
+class OutputTokenLimitError(LLMError):
+    """The provider stopped generating because it exhausted the output budget."""
+
+
 def ollama_base_url(cfg: dict) -> str:
     url = cfg.get("ollama_base_url") or cfg.get("llm_ollama_base_url") or "http://localhost:11434"
     return url.rstrip("/").removesuffix("/v1")
@@ -193,7 +197,7 @@ def _provider_error(provider: str, error: Exception, *, structured_output: bool 
                 return LLMError(f"{name} is temporarily unavailable. Please retry later.")
             return LLMError(f"{name} rejected the request. Check model support and token limits.")
         if isinstance(current, IncompleteOutputException):
-            return LLMError(_TOKEN_LIMIT)
+            return OutputTokenLimitError(_TOKEN_LIMIT)
         if structured_output and isinstance(current, (ValidationError, ResponseParsingError, json.JSONDecodeError)):
             return LLMError(f"{name} did not return valid structured output. Please retry or choose a different model.")
         current = current.__cause__ or current.__context__
@@ -215,7 +219,7 @@ def _completion_text(response, provider: str, *, tools: bool = False) -> str:
         has_tool = bool(choice.message.tool_calls)
         text = choice.message.content
     if stop_reason in {"max_tokens", "length"}:
-        raise LLMError(_TOKEN_LIMIT)
+        raise OutputTokenLimitError(_TOKEN_LIMIT)
     if stop_reason == "schema_enforcement_failed":
         raise LLMError("The model could not produce the required structured output. Please retry or choose a different model.")
     if refusal:

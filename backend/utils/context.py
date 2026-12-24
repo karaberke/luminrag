@@ -22,21 +22,40 @@ _SEPARATOR = "\n\n"
 _TRUNCATION = "... (truncated — context limit reached)"
 
 
-def generation_context_chars(question: str | None, config: dict) -> int:
+def generation_context_chars(question: str | None, config: dict, result: RetrievalResult | None = None) -> int:
     """Passage budget shared by generation and answer reflection.
 
     All-document searches and explicit comparisons share the multi-document
-    budget. Each configured value wins as is.
+    budget. Otherwise an explicit fixed limit takes precedence over Auto's
+    optional expansion for ranked PDF passages.
     """
     generator = config.get("generator", {})
     if all_documents(question, config) or multi_document_source_limit(question):
         return generator.get("multi_document_max_context_chars", DEFAULT_MULTI_DOCUMENT_CONTEXT_CHARS)
-    return generator.get("max_context_chars", DEFAULT_GENERATION_CONTEXT_CHARS)
+    if "max_context_chars" in generator:
+        return generator["max_context_chars"]
+    ceiling = generator.get("auto_pdf_max_context_chars")
+    if (isinstance(ceiling, int) and ceiling > DEFAULT_GENERATION_CONTEXT_CHARS
+            and config.get("pdf_ranking", "auto") == "auto"
+            and result is not None and len(result.chunks) >= 3
+            and all(chunk.modality == "pdf" for chunk in result.chunks)):
+        return max(DEFAULT_GENERATION_CONTEXT_CHARS, _passage_chars(result.chunks, ceiling))
+    return DEFAULT_GENERATION_CONTEXT_CHARS
 
 
 def _header(index: int, chunk: Chunk) -> str:
     heading = pdf_heading(chunk)
     return f"[{index}] ({chunk.modality}) " + (f"{heading}\n" if heading else "")
+
+
+def _passage_chars(chunks: list[Chunk], ceiling: int) -> int:
+    """Count numbered passage text, headings and separators up to a ceiling."""
+    size = len(_SEPARATOR) * max(0, len(chunks) - 1)
+    for index, chunk in enumerate(chunks, start=1):
+        size += len(_header(index, chunk)) + len(chunk.text)
+        if size >= ceiling:
+            return ceiling
+    return size
 
 
 def _greedy_chunks(chunks: list[Chunk], budget: int) -> list[Chunk]:
@@ -140,14 +159,10 @@ def context_chunks(result: RetrievalResult, max_chars: int, *, question: str | N
     explicit comparisons. Ordinary searches use a greedy prefix.
     """
     max_chars = max(0, max_chars)
-    full_size = len(_SEPARATOR) * max(0, len(result.chunks) - 1)
-    for index, chunk in enumerate(result.chunks, start=1):
-        full_size += len(_header(index, chunk)) + len(chunk.text)
-        if full_size > max_chars:
-            break
+    truncated = _passage_chars(result.chunks, max_chars + 1) > max_chars
     # Reserve the notice so headers and separators also fit the same budget.
-    budget = max_chars if full_size <= max_chars else max(0, max_chars - len(_SEPARATOR) - len(_TRUNCATION))
-    if full_size > max_chars:
+    budget = max(0, max_chars - len(_SEPARATOR) - len(_TRUNCATION)) if truncated else max_chars
+    if truncated:
         source_limit = None if all_documents(question, config or {}) else multi_document_source_limit(question)
         if source_limit != 0:
             balanced = _source_balanced_chunks(result.chunks, budget, source_limit)

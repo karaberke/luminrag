@@ -11,6 +11,7 @@ from pathlib import Path
 
 from backend.db.presentation_keywords import PresentationKeywords
 from backend.db.slide_keywords import VISIBLE_PASSAGE
+from backend.retrieval.pdf_keywords import PDFKeywords
 from backend.schemas import Chunk
 
 
@@ -84,7 +85,7 @@ class DocumentStore:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._presentation_keywords: PresentationKeywords | None = None
-        self._pdf_keywords = None
+        self._pdf_keywords = PDFKeywords()
         self._conn = sqlite3.connect(str(self._path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL;")  # safe concurrent reads
@@ -290,16 +291,17 @@ class DocumentStore:
         return passages
 
     def _clear_keywords(self) -> None:
-        if self._pdf_keywords is not None:
-            self._pdf_keywords.clear()
+        self._pdf_keywords.clear()
         if self._presentation_keywords is not None:
             self._presentation_keywords.clear()
 
-    def pdf_keyword_ids(self, rows: list[str], query: str, limit: int, source_id: str | None = None) -> list[str]:
-        from backend.retrieval.pdf_keywords import PDFKeywords
+    def correct_pdf_query(self, indexed_ids: list[str], query: str) -> str:
+        """Use only this workspace's indexed PDF vocabulary for search corrections."""
         with self._lock:
-            if self._pdf_keywords is None:
-                self._pdf_keywords = PDFKeywords()
+            return self._pdf_keywords.correct_query(self._conn, indexed_ids, query)
+
+    def pdf_keyword_ids(self, rows: list[str], query: str, limit: int, source_id: str | None = None) -> list[str]:
+        with self._lock:
             return self._pdf_keywords.search(self._conn, rows, query, limit, source_id)
 
     def presentation_keyword_ids(self, rows: list[str], expression: str, limit: int) -> list[str]:

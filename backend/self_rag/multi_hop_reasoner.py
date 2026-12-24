@@ -182,6 +182,9 @@ def retrieve_for_mode(
     automatic: bool = False,
 ) -> RetrievalResult:
     """Dispatch retrieval independently of the decomposition and reflection LLM calls."""
+    if (automatic and vector_index is not None and config.get("pdf_ranking", "auto") == "auto"
+            and config.get("vector_retriever", {}).get("pdf_keyword_search") is True and store.has_pdf()):
+        sub_question = vector_index.correct_pdf_query(store, sub_question)
     if automatic and mode in {"graph", "hybrid"} and vector_index is not None:
         if graph_builder is None or not graph_builder.graph:
             mode = "dense"
@@ -237,6 +240,8 @@ def reason_with_retrieval(
 
     results: list[RetrievalResult] = []
     routed_modes: set[str] = set()
+    searched_pdfs = False
+    original = None
 
     for sub_q in sub_questions:
         mode = mode_for_all if mode_for_all is not None else route_query(sub_q, config)
@@ -247,6 +252,9 @@ def reason_with_retrieval(
             continue
 
         result = retrieve(sub_q, mode)
+        searched_pdfs |= any(c.modality == "pdf" for c in result.chunks)
+        if sub_q == question:
+            original = result
 
         # When the user forces a retrieval mode, skip the relevance gate — they
         # explicitly chose this path and expect results from it.
@@ -257,6 +265,18 @@ def reason_with_retrieval(
                 continue
 
         results.append(result)
+
+    # A decomposition can drop a qualifier or ask for a broader result than the
+    # paper proves. Keep explicit matches for the original question available
+    # to the final answer verifier even if all subquestions were rejected.
+    if (searched_pdfs and force_routing_mode is None and config.get("query_mode") != "fast"
+            and config.get("pdf_ranking", "auto") == "auto"
+            and config.get("vector_retriever", {}).get("pdf_keyword_search") is True):
+        if original is None:
+            original = retrieve(question, "dense")
+        matches = [c for c in original.chunks if c.pdf_match]
+        if matches:
+            results.insert(0, original.model_copy(update={"chunks": matches, "subgraph": [], "subgraph_node_keys": []}))
 
     if not results:
         logger.warning("No relevant results found across all sub-questions")

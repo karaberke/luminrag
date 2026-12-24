@@ -41,7 +41,7 @@ The API accepts `pdf_ranking` on each query. Ranking applies after the minimum r
 
 | Choice | Value | Selection |
 | --- | --- | --- |
-| Automatic | `auto` | Balances close PDF matches and gives priority to distinct documents for comparisons. Questions like “What does each paper say?” and “Search all my PDFs for the definition” request coverage of every document. |
+| Automatic | `auto` | Looks up numbered PDF sections, searches for definitions within leading papers, balances close matches and prioritizes distinct documents for comparisons. Questions like “What does each paper say?” and “Search all my PDFs for the definition” request coverage of every document. |
 | Relevance | `relevance` | Uses the reranker’s score order even if the same document appears repeatedly. |
 | Balanced | `balanced` | Keeps the leader and lets a new PDF pass a repeated one when the scores differ by at most 0.02. |
 | All documents | `all` | Looks for one passage from each document before filling spare slots. A search with a vector index can include files that lack graph links. |
@@ -53,22 +53,33 @@ The concept list renders equations. When the interactive renderer cannot load, t
 Fast answers carry `verification_status: skipped`; failed verification calls carry
 `unavailable`. Neither displays positive verification badges. Thorough mode
 withholds an answer when its source check reports unsupported factual claims.
+For a matching PDF definition or numbered section, Thorough can request one
+shorter revision and verify it again against the same evidence. This can add
+two provider requests when the first source check fails. Fast skips this retry.
 An AI review can still miss errors; exact quote matching verifies a quote's
 location, not the truth of every statement in the answer.
 
-Explicit multi-document comparisons and summaries use a separate 12,000-character
-passage budget (`generator.multi_document_max_context_chars`); ordinary questions
-keep 4,000 (`generator.max_context_chars`). The two settings are independent and
-each configured value is used as is. Per-question source caps still apply, and
-generation and answer verification see the same bounded numbered passages. A
-larger budget does not guarantee answer quality or latency, and it adds no
-provider calls and changes no provider or model.
+Automatic PDF search checks the indexed vocabulary for unambiguous adjacent
+letter swaps in long words. The original question and quoted passages stay intact.
+For explanations, a second local search can bring a formal definition and the
+passage that gives its context into the answer together. An explicit relevance
+threshold still filters both passages before any promotion.
+
+The ordinary passage budget starts at 4,000 characters. With three or more
+PDF-only results, automatic ranking can use up to 16,000 characters
+(`generator.auto_pdf_max_context_chars`). Set `generator.max_context_chars` to
+use a fixed ordinary budget. Explicit comparisons and all-document searches
+use a separate 12,000-character budget (`generator.multi_document_max_context_chars`).
+Answer verification uses the same numbered passages as generation. More text
+can increase token use. The extra PDF searches run locally.
 
 `graph_extraction` in `config/llm.yaml` defaults to compact model-based extraction for documents outside the PowerPoint outline path:
 up to 64 same-source passages and 32,000 source characters per request, with
 topics, subtopics and concise concept cards produced together. The original
 retrieval passages and page/slide references stay unchanged. A slide and its
 speaker notes form one extraction view, retaining every original passage ID.
+If the model reaches its output limit, a section with multiple views splits
+once at a view boundary. Only those two halves need new extraction calls.
 Every view needs an explicit evidence or no-content classification. Every card
 requires a primary source; unrecognized extra references are discarded only
 when valid independent backing still covers the view. Uncovered material,

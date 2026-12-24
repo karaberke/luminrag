@@ -222,7 +222,8 @@ def reflect_answer(
     cfg = config.get("self_rag", {})
     context = retrieval_result
     if isinstance(context, RetrievalResult):
-        context = prepare_context(context, generation_context_chars(question, config), question=question, config=config)
+        passage_chars = generation_context_chars(question, config, context)
+        context = prepare_context(context, passage_chars, question=question, config=config)
     support_criterion = (
         "For this ordinary conversation, assess factual accuracy using general knowledge. No course-source citation is required."
         if not context.requires_sources else

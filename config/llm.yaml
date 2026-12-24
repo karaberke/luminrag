@@ -65,7 +65,9 @@ generator:
   provider: ollama             # ollama | anthropic
   ollama_base_url: http://localhost:11434
   max_tokens: 4096
-  max_context_chars: 4000     # chars of retrieved context fed into the generation prompt
+  # Auto can expand the 4,000-character passage budget for three or more PDF-only hits.
+  auto_pdf_max_context_chars: 16000
+  # max_context_chars: 4000   # uncomment to use a fixed ordinary budget instead of adaptive PDF sizing
   multi_document_max_context_chars: 12000  # same, for explicit multi-document comparisons/summaries
 
 multi_hop_reasoner:

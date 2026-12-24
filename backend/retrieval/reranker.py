@@ -24,6 +24,7 @@ import os
 import threading
 
 from backend.retrieval.named_pdf import named_pdf, pdf_heading
+from backend.retrieval.pdf_evidence import prioritize_passages
 from backend.schemas import Chunk
 from backend.utils.models import pinned_model_path
 from backend.utils.query_intent import all_documents, multi_document_source_limit
@@ -115,6 +116,8 @@ def _balance_pdf_near_ties(scored: list[tuple[Chunk, float]]) -> list[tuple[Chun
 
 def _rank_sources(query: str, scored: list[tuple[Chunk, float]], config: dict) -> list[tuple[Chunk, float]]:
     """Apply the selected source policy only to passages that passed the cutoff."""
+    retrieved = scored
+    scored = sorted(scored, key=lambda item: item[1], reverse=True)
     strategy = config.get("pdf_ranking", "auto")
     if not scored or strategy == "relevance":
         return scored
@@ -124,11 +127,11 @@ def _rank_sources(query: str, scored: list[tuple[Chunk, float]], config: dict) -
         return _source_representatives_first(scored, source_limit)
     if paper := named_pdf(query, (c for c, _ in scored)):
         # Preserve model order for equal phrase coverage within a named paper.
-        return sorted(scored, key=lambda item: paper.overlap(item[0].text) if item[0].source_id == paper.source_id else 0,
-                      reverse=True)
-    if all(getattr(c, "modality", None) == "pdf" for c, _ in scored):
-        return _balance_pdf_near_ties(scored)
-    return scored
+        scored = sorted(scored, key=lambda item: paper.overlap(item[0].text) if item[0].source_id == paper.source_id else 0,
+                        reverse=True)
+    elif all(getattr(c, "modality", None) == "pdf" for c, _ in scored):
+        scored = _balance_pdf_near_ties(scored)
+    return prioritize_passages(scored, retrieved) if strategy == "auto" else scored
 
 
 def _degraded(
@@ -232,8 +235,6 @@ def rerank(
                 f"Reranker: dropped {dropped}/{before} chunks below "
                 f"min_relevancy={min_relevancy:.2f}"
             )
-
-    scored.sort(key=lambda x: x[1], reverse=True)
 
     scored = _cap(_rank_sources(query, scored, config), max_sources)
 
