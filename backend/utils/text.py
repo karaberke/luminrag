@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 
 _INLINE_MARKUP = re.compile(r"\*\*|__|~~|`{1,3}|\*|_")
 
@@ -49,20 +50,45 @@ def _citation_text(text: str) -> tuple[str, list[tuple[int, int]]]:
     return "".join(characters), offsets
 
 
+def _word_part(char: str) -> bool:
+    # CJK words need not have spaces on either side of a quoted phrase.
+    return bool(char) and (char.isalnum() or char == "_" or unicodedata.category(char).startswith("M")) and not (
+        unicodedata.name(char, "").startswith(("CJK ", "HIRAGANA ", "KATAKANA ", "HANGUL "))
+    )
+
+
+def cuts_token(text: str, index: int) -> bool:
+    """Reject fragments of words, hyphenated compounds and signed or decimal numbers."""
+    if not 0 < index < len(text):
+        return False
+    left, right = text[index - 1], text[index]
+    before = text[index - 2] if index >= 2 else ""
+    after = text[index + 1:index + 2]
+    if _word_part(left) and _word_part(right):
+        return True
+    if left in "-‐‑" and _word_part(before) and _word_part(right):
+        return True
+    if right in "-‐‑" and _word_part(left) and _word_part(after):
+        return True
+    if left in "+-−" and (right.isdecimal() or right == "." and after.isdecimal()):
+        return True
+    return (left in ".," and right.isdecimal() and (left == "." or before.isdecimal())
+            or left.isdecimal() and right in ".," and after.isdecimal())
+
+
 def find_quote_span(text: str, quote: str) -> tuple[int, int] | None:
     """Find an unambiguous real quote; never fuzzy-match or invent source text."""
     quote = quote.strip()
     if not quote:
         return None
-    start = text.find(quote)
-    if start >= 0:
-        return (start, start + len(quote)) if text.find(quote, start + 1) < 0 else None
+    # Even an exact match may have a second occurrence with different extraction spacing.
     normalized, offsets = _citation_text(text)
     needle = _citation_text(quote)[0].strip()
     if not needle:
         return None
     start = normalized.find(needle)
-    if start < 0 or normalized.find(needle, start + 1) >= 0:
+    if (start < 0 or normalized.find(needle, start + 1) >= 0
+            or cuts_token(normalized, start) or cuts_token(normalized, start + len(needle))):
         return None
     return offsets[start][0], offsets[start + len(needle) - 1][1]
 

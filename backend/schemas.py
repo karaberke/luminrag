@@ -25,7 +25,9 @@ class Chunk(BaseModel):
     modality: Modality
     metadata: dict = Field(default_factory=dict)
     # A query-time match must never become part of an imported or exported source.
-    pdf_match: Literal["definition", "overview", "section"] | None = Field(default=None, exclude=True)
+    pdf_match: Literal[
+        "definition", "overview", "section", "comparison", "reference", "method", "term"
+    ] | None = Field(default=None, exclude=True)
 
     @property
     def is_presentation_slide(self) -> bool:

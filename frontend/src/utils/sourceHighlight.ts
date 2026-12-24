@@ -1,5 +1,6 @@
 import { zipSync } from 'fflate'
 import { readBoundedArchive, type ArchiveLimits } from './archive'
+import { cutsToken } from './citations'
 
 interface NormalizedText { text: string; starts: number[]; ends: number[] }
 
@@ -45,7 +46,9 @@ export function findSourceTextRange(text: string, quote: string, context?: strin
     if (within < 0 || passage.indexOf(needle, within + 1) >= 0) return null
     start = passageStart + within
   }
-  return start < 0 ? null : { start: source.starts[start], end: source.ends[start + needle.length - 1] }
+  if (start < 0) return null
+  const range = { start: source.starts[start], end: source.ends[start + needle.length - 1] }
+  return cutsToken(text, range.start) || cutsToken(text, range.end) ? null : range
 }
 
 /** A second occurrence rules out a unique match even when both are on the same page. */
@@ -65,12 +68,16 @@ export function resolveSourceQuotePage(pages: Array<{ page: number; text: string
   const needle = normalizeWithOffsets(quote).text
   if (!needle) return null
   const normalized = pages.map(({ page, text }) => ({ page, text: normalizeWithOffsets(text).text }))
-  const exact = uniqueMatchPage(normalized, needle)
-  if (exact !== null) return exact
-  const context = normalizeWithOffsets(passage).text
-  const within = context.indexOf(needle)
-  if (context === needle || within < 0 || context.indexOf(needle, within + 1) >= 0) return null
-  return uniqueMatchPage(normalized, context)
+  let candidate = uniqueMatchPage(normalized, needle)
+  if (candidate === null) {
+    const context = normalizeWithOffsets(passage).text
+    const within = context.indexOf(needle)
+    if (context === needle || within < 0 || context.indexOf(needle, within + 1) >= 0) return null
+    candidate = uniqueMatchPage(normalized, context)
+  }
+  // Check word boundaries on the original page before reporting an exact location.
+  const page = pages.find(item => item.page === candidate)
+  return page && findSourceTextRange(page.text, quote, passage) ? page.page : null
 }
 
 /** Mark only text nodes, never HTML strings. Supports PDF text spans and styled Word runs. */

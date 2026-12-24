@@ -343,6 +343,22 @@ class DocumentStore:
         with self._lock:
             return self._conn.execute("SELECT 1 FROM chunks WHERE modality = 'pdf' LIMIT 1").fetchone() is not None
 
+    def pdf_page_candidates(self, first: int, last: int, source_id: str | None = None) -> list[tuple[str, str, int, int]]:
+        """Read page bounds without loading bodies. Named queries can use idx_source_id."""
+        scope = "AND source_id = ?" if source_id is not None else ""
+        params = (source_id, last, first) if source_id is not None else (last, first)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT chunk_id, source_id, "
+                "coalesce(json_extract(metadata, '$.page_start'), json_extract(metadata, '$.page_number')) AS lo, "
+                "coalesce(json_extract(metadata, '$.page_end'), json_extract(metadata, '$.page_start'), "
+                "json_extract(metadata, '$.page_number')) AS hi "
+                f"FROM chunks WHERE modality = 'pdf' {scope} AND lo <= ? AND hi >= ? "
+                "AND 0 < lo AND lo <= hi AND hi <= 1000000 LIMIT 4096",
+                params,
+            )
+            return [(cid, source, lo, hi) for cid, source, lo, hi in rows if type(lo) is int and type(hi) is int]
+
     def visible_chunk_sources(self) -> dict[str, str]:
         with self._lock:
             return dict(self._conn.execute(f"SELECT chunk_id, source_id FROM chunks WHERE {VISIBLE_PASSAGE}"))

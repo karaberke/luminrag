@@ -49,11 +49,11 @@ _STOPWORDS = frozenset({
     "also", "just", "very", "please",
 })
 
-_GREETING_PREFIXES = (
-    "hi ", "hello", "hey ", "thanks", "thank you", "ok", "okay",
-    "good morning", "good afternoon", "good evening",
+_GREETING_RE = re.compile(
+    r"(?:(?:hi|hello|hey)(?: there)?|ok(?:ay)?|good (?:morning|afternoon|evening)"
+    r"|(?:thanks|thank you)(?: (?:so much|very much|a lot))?(?: for (?:the |your )?help)?)\b"
 )
-_GREETING_RE = re.compile(r"^(?:" + "|".join(re.escape(g.strip()) for g in _GREETING_PREFIXES) + r")\b")
+_SMALL_TALK_RE = re.compile(r"how are you(?: doing)?(?: today)?")
 
 # Questions that map deterministically to "dense" (single-hop factual).
 _DENSE_PREFIXES = (
@@ -80,15 +80,10 @@ _GRAPH_PREFIXES = (
 )
 
 # Phrases anywhere in the question that strongly signal multi-hop reasoning.
-_GRAPH_SIGNALS = (
-    "compared to", "in comparison",
-    "difference between", "relationship between", "connection between",
-    "affect", "effect on", "impact on",
-    "leads to", "results in", "causes",
-    "in terms of", "with respect to",
-    "similar to", "as opposed to",
-    "contrast between", "trade-off",
-    "why does", "why do", "why is",
+_GRAPH_SIGNAL_RE = re.compile(
+    r"\b(?:compared to|in comparison|difference between|relationship between|connection between"
+    r"|affect(?:s|ed|ing)?|effect on|impact on|leads to|results in|causes|in terms of|with respect to"
+    r"|similar to|as opposed to|contrast between|trade-offs?|why does|why do|why is)\b"
 )
 
 # ---------------------------------------------------------------------------
@@ -113,6 +108,13 @@ def _classify_heuristic(question: str) -> RoutingMode | None:
         return "none"
 
     q_lower = q.lower()
+    # Only a complete social exchange can bypass source grounding. Classify
+    # the request after the greeting, but leave the retrieval query intact.
+    greeting = _GREETING_RE.match(q_lower)
+    if greeting:
+        q_lower = q_lower[greeting.end():].strip(" \t\r\n.,!?;:–—-")
+        if not q_lower or _SMALL_TALK_RE.fullmatch(q_lower) or _GREETING_RE.fullmatch(q_lower):
+            return "none"
 
     # An explicit comparison across several documents needs both dense
     # coverage of every source and graph relations; "how do" alone must not
@@ -123,20 +125,15 @@ def _classify_heuristic(question: str) -> RoutingMode | None:
     # Graph signals first — "why does X affect Y?" beats any other pattern
     if any(q_lower.startswith(p) for p in _GRAPH_PREFIXES):
         return "graph"
-    if any(signal in q_lower for signal in _GRAPH_SIGNALS):
+    if _GRAPH_SIGNAL_RE.search(q_lower):
         return "graph"
 
     # Dense signals — "What is X?", "Define Y", etc.
     if any(q_lower.startswith(p) for p in _DENSE_PREFIXES):
         return "dense"
 
-    # Greetings / small talk
-    if _GREETING_RE.match(q_lower):
-        return "none"
-
-    # A short topic name still needs source retrieval; length alone cannot
-    # make a domain term an unsourced general-conversation request.
-    if len(_content_words(q)) < 3:
+    # A short topic or a request with a casual preamble still needs sources.
+    if greeting or len(_content_words(q)) < 3:
         return "dense"
 
     return None  # ambiguous — defer to LLM

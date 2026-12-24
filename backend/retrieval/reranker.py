@@ -4,9 +4,8 @@ cross-encoder model, applies an optional relevancy cutoff, and caps the
 source count.
 
 Cross-encoders (unlike bi-encoders) take the full (query, passage) pair and
-produce a single calibrated relevance logit, which we map to (0, 1) via
-sigmoid.  Scores are much more meaningful than raw cosine similarity from the
-embedding model.
+produce a relevance logit. Its sigmoid is a ranking score, not a calibrated
+probability of relevance.
 
 Model: cross-encoder/ms-marco-MiniLM-L-6-v2 (~91 MB, CPU-friendly).
 Lazy-loaded on first call and cached for the process lifetime.
@@ -18,12 +17,15 @@ Public API:
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Iterator
+from itertools import groupby, islice
 import logging
 import math
 import os
 import threading
 
 from backend.retrieval.named_pdf import named_pdf, pdf_heading
+from backend.retrieval.fusion import fuse_rankings, interleave
 from backend.retrieval.pdf_evidence import prioritize_passages
 from backend.schemas import Chunk
 from backend.utils.models import pinned_model_path
@@ -44,7 +46,10 @@ _inference_lock = threading.RLock()
 _DEFAULT_MODEL = "Xenova/ms-marco-MiniLM-L-6-v2"
 # FastEmbed's default of 64 pairs exceeds a 2 GiB container at 512 tokens.
 RERANK_BATCH_SIZE = 8
+_LONG_PAIR_CHARS = 1024
 _PDF_NEAR_TIE = 0.02
+# Overlap checks are only useful near the front of the generation context.
+_PDF_OVERLAP_WINDOW = 32
 
 
 def _get_cross_encoder(model_name: str):
@@ -114,6 +119,33 @@ def _balance_pdf_near_ties(scored: list[tuple[Chunk, float]]) -> list[tuple[Chun
     return ordered
 
 
+def _prefer_distinct_passages(ranked: list[tuple[Chunk, float]]) -> list[tuple[Chunk, float]]:
+    """Defer reproduced PDF text behind close alternatives, keeping every citation."""
+    seen: list[tuple[str, str]] = []
+    ordered = []
+    deferred = []
+    strongest = 0.0
+    for chunk, score in ranked[:_PDF_OVERLAP_WINDOW]:
+        # Source balancing can put nearby scores out of order. No deferred
+        # hit may be passed by a much weaker one, even across a run of copies.
+        if deferred and (score <= 0 or strongest > round(score + _PDF_NEAR_TIE, 4)):
+            ordered.extend(deferred)
+            deferred.clear()
+            strongest = 0.0
+        if score > 0 and 120 <= len(chunk.text) <= 4096:
+            heading = pdf_heading(chunk)
+            # Only complete text containment counts. Shared pages, common
+            # boilerplate, or changed measurements alone are insufficient.
+            text = " " + " ".join(chunk.text.split()) + " "
+            if any(heading == title and text in previous for title, previous in seen):
+                deferred.append((chunk, score))
+                strongest = max(strongest, score)
+                continue
+            seen.append((heading, text))
+        ordered.append((chunk, score))
+    return ordered + deferred + ranked[_PDF_OVERLAP_WINDOW:]
+
+
 def _rank_sources(query: str, scored: list[tuple[Chunk, float]], config: dict) -> list[tuple[Chunk, float]]:
     """Apply the selected source policy only to passages that passed the cutoff."""
     retrieved = scored
@@ -121,16 +153,33 @@ def _rank_sources(query: str, scored: list[tuple[Chunk, float]], config: dict) -
     strategy = config.get("pdf_ranking", "auto")
     if not scored or strategy == "relevance":
         return scored
+    if strategy == "auto" and all(getattr(c, "pdf_match", None) == "comparison" for c, _ in scored):
+        # Combine the question score with each file's title-free retrieval rank.
+        groups: dict[str, list[str]] = {}
+        by_id = {c.id: (c, score) for c, score in scored}
+        for c, _ in scored:
+            groups.setdefault(c.source_id, []).append(c.id)
+        for source, ids in groups.items():
+            candidates = [c.id for c, _ in retrieved if c.source_id == source]
+            groups[source] = fuse_rankings(ids, candidates, len(ids))
+        return [by_id[cid] for cid in interleave(groups.values())]
     if all_documents(query, config):
         return _source_representatives_first(scored, len(scored))
     if strategy == "auto" and (source_limit := multi_document_source_limit(query)):
         return _source_representatives_first(scored, source_limit)
     if paper := named_pdf(query, (c for c, _ in scored)):
-        # Preserve model order for equal phrase coverage within a named paper.
-        scored = sorted(scored, key=lambda item: paper.overlap(item[0].text) if item[0].source_id == paper.source_id else 0,
-                        reverse=True)
+        # Once scoped to one paper, phrase matches help break near ties but
+        # should not outrank a clearly stronger answer in that same file.
+        if strategy == "auto" and all(c.source_id == paper.source_id for c, _ in scored):
+            leaders = [item for item in scored if item[1] >= scored[0][1] - _PDF_NEAR_TIE]
+            scored[:len(leaders)] = sorted(leaders, key=lambda item: paper.overlap(item[0].text), reverse=True)
+        else:
+            scored = sorted(scored, key=lambda item: paper.overlap(item[0].text) if item[0].source_id == paper.source_id else 0,
+                            reverse=True)
     elif all(getattr(c, "modality", None) == "pdf" for c, _ in scored):
         scored = _balance_pdf_near_ties(scored)
+        if strategy == "auto":
+            scored = _prefer_distinct_passages(scored)
     return prioritize_passages(scored, retrieved) if strategy == "auto" else scored
 
 
@@ -157,6 +206,17 @@ def _degraded(
         "no relevancy cutoff requested."
     )
     return capped
+
+
+def _inference_batches(query: str, texts: list[str]) -> Iterator[list[str]]:
+    # FastEmbed pads a batch to its longest pair. Long pairs score faster
+    # individually on CPU and release the shared inference gate sooner.
+    def batch_size(text: str) -> int:
+        return 1 if len(query) + len(text) >= _LONG_PAIR_CHARS else RERANK_BATCH_SIZE
+
+    for size, group in groupby(texts, key=batch_size):
+        while batch := list(islice(group, size)):
+            yield batch
 
 
 def rerank(
@@ -204,10 +264,9 @@ def rerank(
         scores_by_text = {}
         # Release both locks between bounded batches so no reservation spans
         # every candidate; model lock first, shared native gate second.
-        for start in range(0, len(texts), RERANK_BATCH_SIZE):
-            batch = texts[start:start + RERANK_BATCH_SIZE]
+        for batch in _inference_batches(query, texts):
             with reserve_model_resource(_inference_lock), reserve_native_inference():
-                for text, raw in zip(batch, ce.rerank(query, batch, batch_size=RERANK_BATCH_SIZE), strict=True):
+                for text, raw in zip(batch, ce.rerank(query, batch, batch_size=len(batch)), strict=True):
                     score = float(raw)
                     if not math.isfinite(score):
                         raise ValueError("Reranker returned a non-finite score.")

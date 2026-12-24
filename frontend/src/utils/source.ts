@@ -1,4 +1,5 @@
 import type { EvidenceChunk } from '../types'
+import { cutsToken } from './citations'
 import { API_BASE, apiUrl } from './api'
 import { cachedAssetUrl, cachedPassage, cachedSourceName, cachedSourceUrl, isCachedBlobUrl } from '../storage/db'
 
@@ -9,11 +10,17 @@ export function openSourceEvidence(chunk: EvidenceChunk): void {
 /** Offsets from Python are Unicode code points; quotes are never inferred by the viewer. */
 export function validatedEvidenceQuote(chunk: EvidenceChunk): string | null {
   if (!chunk.quote || !chunk.quote.trim()) return null
-  if (chunk.quote_start != null || chunk.quote_end != null) {
-    const characters = Array.from(chunk.text)
-    return Number.isSafeInteger(chunk.quote_start) && Number.isSafeInteger(chunk.quote_end) && chunk.quote_start! >= 0 && chunk.quote_end! > chunk.quote_start! && chunk.quote_end! <= characters.length && characters.slice(chunk.quote_start!, chunk.quote_end!).join('') === chunk.quote ? chunk.quote : null
+  let { quote_start: start, quote_end: end } = chunk
+  if (start == null && end == null) {
+    const offset = chunk.text.indexOf(chunk.quote)
+    if (offset < 0 || chunk.text.indexOf(chunk.quote, offset + 1) >= 0) return null
+    start = Array.from(chunk.text.slice(0, offset)).length
+    end = start + Array.from(chunk.quote).length
   }
-  return chunk.text.includes(chunk.quote) ? chunk.quote : null
+  if (start == null || end == null || !Number.isSafeInteger(start) || !Number.isSafeInteger(end)) return null
+  const characters = Array.from(chunk.text)
+  if (start < 0 || end <= start || end > characters.length || cutsToken(characters, start) || cutsToken(characters, end)) return null
+  return characters.slice(start, end).join('') === chunk.quote ? chunk.quote : null
 }
 
 /** Each selectable quote carries its own original-document location. */

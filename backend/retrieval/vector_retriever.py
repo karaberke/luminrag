@@ -19,7 +19,6 @@ Public retrieval function:
 
 from __future__ import annotations
 
-from collections import Counter
 import json
 import logging
 from pathlib import Path
@@ -31,9 +30,13 @@ from backend.db.document_store import DocumentStore
 from backend.credentials import is_hosted
 from backend.native import top_k_rows
 from backend.retrieval.embedder import PINNED_EMBEDDING_MODELS, Embedder, query_embedding
-from backend.retrieval.named_pdf import NamedPDF, match_pdf_title, matching_heading
+from backend.retrieval.named_pdf import NamedPDF, match_pdf_title, matching_heading, single_pdf_reference
+from backend.retrieval.fusion import fuse_rankings, interleave
+from backend.retrieval.pdf_comparison import PDFComparison
 from backend.retrieval.pdf_evidence import supporting_passages
 from backend.retrieval.pdf_keywords import keyword_expression
+from backend.retrieval.pdf_pages import has_page_request, located_pdf_pages
+from backend.retrieval.pdf_references import reference_passages
 from backend.retrieval.pdf_sections import find_section
 from backend.retrieval.slide_context import use_slide_context
 from backend.schemas import Chunk, RetrievalResult
@@ -287,30 +290,27 @@ def _presentation_terms(question: str, *, include_figures: bool = False) -> str:
     return keyword_expression(question)
 
 
-def _fuse_rankings(dense: list[str], keywords: list[str], limit: int) -> list[str]:
-    scores: Counter[str] = Counter()
-    for ranking in (dense, keywords):
-        for rank, chunk_id in enumerate(ranking, 1):
-            scores[chunk_id] += 1 / (60 + rank)
-    # Counter preserves first appearance, giving tied results a stable dense-first order.
-    return [cid for cid, _ in scores.most_common(limit)]
+def has_slide_request(query: str) -> bool:
+    match = _SLIDE.search(query)
+    if not match or _SLIDE.search(query, match.end()) or re.match(r"\s*(?:[-–,]|and|to)\s*\d", query[match.end():], re.I):
+        return False
+    normalized = query.casefold().replace("_", " ")
+    lectures = _LECTURE.findall(normalized)
+    return len(lectures) == 1 or (not lectures and ".pptx" in normalized)
 
 
 def _located_slide(query: str, store: DocumentStore, top_k: int) -> list[Chunk] | None:
-    match = _SLIDE.search(query)
-    if not match or _SLIDE.search(query, match.end()) or re.match(r"\s*(?:[-–,]|and|to)\s*\d", query[match.end():], re.I):
+    if not has_slide_request(query):
         return None
     normalized = query.casefold().replace("_", " ")
     lectures = _LECTURE.findall(normalized)
-    if len(lectures) > 1 or not lectures and ".pptx" not in normalized:
-        return None
     names = {sid: name.casefold().replace("_", " ") for sid, name in store.presentation_filenames().items()}
     sources = [sid for sid, name in names.items() if re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", normalized)]
     if not sources and lectures and ".pptx" not in normalized:
         sources = [sid for sid, name in names.items() if lectures == _LECTURE.findall(name)]
     if len(sources) != 1:
         return []
-    return store.chunks_on_slide(sources[0], int(match[1]), top_k)
+    return store.chunks_on_slide(sources[0], int(_SLIDE.search(query)[1]), top_k)
 
 
 def _include_named_pdf_match(paper: NamedPDF, chunks: list[Chunk], index: VectorIndex, store: DocumentStore) -> list[Chunk]:
@@ -348,6 +348,28 @@ def _cover_sources(ranked: list[str], store: DocumentStore, limit: int) -> list[
     return list(chosen)
 
 
+def _comparison_chunks(question: str, comparison: PDFComparison, index: VectorIndex, store: DocumentStore,
+                       settings: dict, top_k: int) -> list[Chunk]:
+    """Give both titles a candidate pool before fusion, sharing one query embedding."""
+    keywords = settings.get("pdf_keyword_search") is True
+    limit = _KEYWORD_CANDIDATES if keywords and top_k == 5 else top_k
+    query = comparison.focus
+    vector = query_embedding(index.embedder, query)
+    if has_page_request(question):
+        pages = [located_pdf_pages(question, index, store, limit, query_vector=vector, source_id=source) or []
+                 for source in comparison.sources]
+        return [c.model_copy(update={"pdf_match": "comparison"}) for c in interleave(pages)[:limit]]
+    groups = []
+    for source in comparison.sources:
+        hits = index.search(query, limit, query_vector=vector, allowed_ids=store.pdf_chunk_ids(source))
+        lexical = index.pdf_keyword_ids(store, query, limit, source) if keywords else []
+        semantic = [cid for cid, _ in hits]
+        fused = fuse_rankings(semantic, lexical, limit)
+        groups.append(list(dict.fromkeys(semantic[:1] + lexical[:1] + fused)))
+    chunks = store.get_chunks_by_ids(interleave(groups)[:limit])
+    return [c.model_copy(update={"pdf_match": "comparison"}) for c in chunks]
+
+
 def retrieve_dense(
     query: str,
     index: VectorIndex,
@@ -371,7 +393,25 @@ def retrieve_dense(
     """
     settings = config.get("vector_retriever", {})
     top_k = settings.get("top_k", 5)
-    chunks = _located_slide(query, store, top_k)
+    comparison = config.get("pdf_comparison")
+    paper = config.get("pdf_paper")
+    if config.get("pdf_unresolved"):
+        return RetrievalResult(chunks=[], subgraph=[], routing_mode="dense")
+    chunks = None
+    if comparison:
+        chunks = _comparison_chunks(query, comparison, index, store, settings, top_k)
+    elif not paper:
+        chunks = _located_slide(query, store, top_k)
+    coverage = not paper and not comparison and all_documents(query, config)
+    if chunks is None and has_page_request(query):
+        page_limit = max(1, int(config.get("graph_retriever", {}).get("max_chunks", 80))) if coverage else top_k
+        source_id = paper.source_id if paper else None
+        across = coverage or bool(multi_document_source_limit(query))
+        references = ()
+        if not across and config.get("pdf_ranking", "auto") == "auto":
+            references = tuple(reference_passages(query, index, store, source_id))
+        chunks = located_pdf_pages(query, index, store, page_limit, query_vector=query_vector,
+                                   source_id=source_id, across_files=across, references=references)
     if chunks is None:
         figure_keywords = settings.get("presentation_figure_keyword_search") is True and is_figure_question(query)
         slide_search = presentation_keywords and use_slide_context(query, config)
@@ -380,8 +420,10 @@ def retrieve_dense(
         terms = _presentation_terms(query, include_figures=figure_keywords) if use_keywords else ""
         keywords = index.presentation_keyword_ids(store, terms) if terms else []
         limit = _KEYWORD_CANDIDATES if keywords or slide_search else top_k
-        coverage = all_documents(query, config)
-        paper = None if coverage else match_pdf_title(query, store.source_filenames())
+        paper = None if coverage else paper or match_pdf_title(query, store.source_filenames())
+        if (not paper and not coverage and single_pdf_reference(query)
+                and not multi_document_source_limit(query) and not _SLIDE.search(query)):
+            return RetrievalResult(chunks=[], subgraph=[], routing_mode="dense")
         source_id = paper.source_id if paper else None
         if paper:
             keywords = []
@@ -402,7 +444,7 @@ def retrieve_dense(
         matches = supporting_passages(query, index, store, ids, source_id) if auto_pdf else {}
         slots = limit if coverage or slide_search or (auto_pdf and top_k == 5) else top_k
         if keywords:
-            ids = _fuse_rankings(ids, keywords, slots)
+            ids = fuse_rankings(ids, keywords, slots)
         else:
             ids = ids[:slots]
         if search_pdf:

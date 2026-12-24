@@ -21,12 +21,16 @@ from pydantic import BaseModel, Field
 
 from backend.llm import structured
 from backend.retrieval.embedder import query_embedding
-from backend.retrieval.named_pdf import match_pdf_title
+from backend.retrieval.named_pdf import match_pdf_title, single_pdf_reference
+from backend.retrieval.pdf_comparison import resolve_pdf_scope
+from backend.retrieval.pdf_references import has_reference
+from backend.retrieval.pdf_pages import has_page_request
 from backend.schemas import Chunk, GraphTriple, RetrievalResult
 from backend.retrieval.query_router import route_query
-from backend.retrieval.vector_retriever import retrieve_dense
+from backend.retrieval.vector_retriever import has_slide_request, retrieve_dense
 from backend.retrieval.graph_retriever import retrieve_graph
 from backend.self_rag.self_rag_reflector import reflect_retrieval
+from backend.utils.context import context_chunks
 from backend.utils.query_intent import all_documents, multi_document_source_limit
 
 logger = logging.getLogger(__name__)
@@ -196,8 +200,18 @@ def retrieve_for_mode(
         return _retrieve_hybrid(sub_question, vector_index, graph_builder, store, embedder, config,
                                 source_limit=source_limit)
     if mode == "graph":
-        return retrieve_graph(sub_question, graph_builder, store, embedder, config, source_limit=source_limit)
+        result = retrieve_graph(sub_question, graph_builder, store, embedder, config, source_limit=source_limit)
+        if not automatic or vector_index is None or any(c.text.strip() for c in result.chunks):
+            return result
     return retrieve_dense(sub_question, vector_index, store, config)
+
+
+def retrieval_config(question: str, config: dict, store, _routing_mode: str | None) -> dict:
+    """Resolve file scope against the current workspace before decomposition."""
+    if store is None:
+        return {**config, "pdf_ranking": "all"} if all_documents(question, config) else config
+    names = store.source_filenames("pdf") if store.has_pdf() else {}
+    return resolve_pdf_scope(question, config, names)
 
 
 def reason(
@@ -212,9 +226,8 @@ def reason(
     retrieve_callback: Callable[[str, str], RetrievalResult] | None = None,
 ) -> RetrievalResult:
     """Run the reasoner with an existing collection of retrieval resources."""
-    if all_documents(question, config):
-        config = {**config, "pdf_ranking": "all"}
     if retrieve_callback is None:
+        config = retrieval_config(question, config, store, force_routing_mode)
         retrieve_callback = partial(
             retrieve_for_mode, vector_index=vector_index, graph_builder=graph_builder,
             store=store, embedder=embedder, config=config, source_limit=multi_document_source_limit(question) or None,
@@ -230,17 +243,27 @@ def reason_with_retrieval(
     force_routing_mode: str | None = None,
 ) -> RetrievalResult:
     """Route subquestions, retrieve their evidence and merge the relevant results."""
-    cfg = config.get("multi_hop_reasoner", {})
-    sub_questions = [question] if config.get("query_mode") == "fast" else _decompose(question, cfg)
-    logger.debug(f"Decomposed '{question}' → {len(sub_questions)} sub-questions")
-    # Decomposition can remove the words that make a comparison use hybrid retrieval.
+    comparison = multi_document_source_limit(question) or all_documents(question, config)
+    # A rewrite can lose a file, page or slide number. Search the stated location
+    # directly and let answer verification check the final ranked passages.
+    if config.get("pdf_unresolved"):
+        return RetrievalResult(chunks=[], subgraph=[], routing_mode=force_routing_mode or "dense")
+    located = bool(config.get("pdf_comparison") or config.get("pdf_paper") or has_page_request(question))
+    if not located and not comparison:
+        located = single_pdf_reference(question) or has_slide_request(question) or has_reference(question)
+    fast = config.get("query_mode") == "fast"
+    sub_questions = [question]
+    if not fast and not located:
+        sub_questions = list(dict.fromkeys(_decompose(question, config.get("multi_hop_reasoner", {}))))
     mode_for_all = force_routing_mode
-    if mode_for_all is None and (multi_document_source_limit(question) or all_documents(question, config)):
-        mode_for_all = "hybrid"
+    if mode_for_all is None:
+        if located:
+            mode_for_all = "dense"
+        elif comparison:
+            mode_for_all = "hybrid"
 
     results: list[RetrievalResult] = []
     routed_modes: set[str] = set()
-    searched_pdfs = False
     original = None
 
     for sub_q in sub_questions:
@@ -252,31 +275,40 @@ def reason_with_retrieval(
             continue
 
         result = retrieve(sub_q, mode)
-        searched_pdfs |= any(c.modality == "pdf" for c in result.chunks)
         if sub_q == question:
             original = result
 
         # When the user forces a retrieval mode, skip the relevance gate — they
         # explicitly chose this path and expect results from it.
-        if force_routing_mode is None and config.get("query_mode") != "fast" and any(chunk.text.strip() for chunk in result.chunks):
+        if force_routing_mode is None and not fast and not located and any(chunk.text.strip() for chunk in result.chunks):
             verdict = reflect_retrieval(sub_q, result, config)
             if not verdict.is_relevant:
-                logger.debug(f"Reflection deemed irrelevant, skipping: {sub_q!r}")
+                # The retrieval check sees a short prefix before reranking. It
+                # cannot reject a passage that never fit in that preview.
+                budget = config.get("self_rag", {}).get("max_context_chars", 2000)
+                preview = context_chunks(result, budget, question=sub_q, config=config)
+                seen = {c.id for c, full in zip(preview, result.chunks) if c.text == full.text}
+                remaining = [c for c in result.chunks if c.id not in seen or (sub_q == question and c.pdf_match)]
+                if remaining:
+                    results.append(result.model_copy(update={"chunks": remaining, "subgraph": [], "subgraph_node_keys": []}))
                 continue
 
         results.append(result)
 
-    # A decomposition can drop a qualifier or ask for a broader result than the
-    # paper proves. Keep explicit matches for the original question available
-    # to the final answer verifier even if all subquestions were rejected.
-    if (searched_pdfs and force_routing_mode is None and config.get("query_mode") != "fast"
-            and config.get("pdf_ranking", "auto") == "auto"
-            and config.get("vector_retriever", {}).get("pdf_keyword_search") is True):
-        if original is None:
-            original = retrieve(question, "dense")
-        matches = [c for c in original.chunks if c.pdf_match]
-        if matches:
-            results.insert(0, original.model_copy(update={"chunks": matches, "subgraph": [], "subgraph_node_keys": []}))
+    if routed_modes == {"none"} and question not in sub_questions:
+        # Conversational rewrites must not turn a factual request into an
+        # unsourced chat. Recheck the user's words without another model call.
+        mode = route_query(question, {"query_router": {"use_llm_fallback": False}})
+        if mode != "none":
+            return retrieve(question, mode)
+
+    # A decomposition can drop a condition or even an entire requested part.
+    # Include a bounded search for the original wording in the final rerank.
+    if (original is None and force_routing_mode is None and config.get("query_mode") == "thorough"
+            and config.get("pdf_ranking", "auto") == "auto" and routed_modes != {"none"}):
+        original = retrieve(question, "dense")
+        if original.chunks:
+            results.insert(0, original.model_copy(update={"chunks": original.chunks[:5]}))
 
     if not results:
         logger.warning("No relevant results found across all sub-questions")

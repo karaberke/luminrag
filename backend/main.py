@@ -61,7 +61,7 @@ from backend.utils.state import (
     reconcile_graph_sources,
     run_locked,
 )
-from backend.utils.query_intent import all_documents, multi_document_source_limit
+from backend.utils.query_intent import multi_document_source_limit
 from backend.utils.uploads import (
     AUDIO_EXT,
     DERIVED_ASSET_DIRS,
@@ -127,7 +127,7 @@ from backend.graph.schema import (
     make_key,
     normalise_relation_label,
 )
-from backend.self_rag.multi_hop_reasoner import reason_with_retrieval
+from backend.self_rag.multi_hop_reasoner import reason_with_retrieval, retrieval_config
 from backend.generation.generator import generate
 from backend.schemas import Chunk, CitationSpan, GenerationResult, RetrievalResult
 from backend.workspace import (
@@ -567,7 +567,7 @@ class EvidenceChunkResponse(BaseModel):
     additional_quotes: list[EvidenceExcerpt] = Field(default_factory=list, max_length=3)
     timestamp: str | None = None
     retrieval_source: str | None = None  # "dense" | "graph" | "both" (hybrid mode only)
-    relevancy_score: float | None = None  # cosine similarity vs. query, set by reranker
+    relevancy_score: float | None = None  # sigmoid of the cross-encoder score
 
 
 class ReflectionVerdictResponse(BaseModel):
@@ -1741,8 +1741,7 @@ def _prepare_query(request: QueryRequest) -> _QuerySnapshot | QueryResponse:
         routing_mode = "graph"
 
     config = {**state.config, "query_mode": request.query_mode, "pdf_ranking": request.pdf_ranking}
-    if all_documents(q, config):
-        config["pdf_ranking"] = "all"
+    config = retrieval_config(q, config, state.store, routing_mode)
     if request.max_sources is not None or request.min_relevancy is not None:
         config["vector_retriever"] = {**config.get("vector_retriever", {}), "presentation_slide_context": False}
     return _QuerySnapshot(

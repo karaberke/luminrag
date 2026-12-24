@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from collections import Counter
 import re
+import unicodedata
 from typing import TYPE_CHECKING
 
 from backend.retrieval.pdf_keywords import STOP_WORDS
+from backend.retrieval.pdf_references import reference_passages
 from backend.schemas import Chunk
 
 if TYPE_CHECKING:
@@ -34,9 +36,65 @@ def _definition_score(text: str, terms: set[str]) -> int:
                 for word in (match[1] or match[2]).split() if word in terms), default=0)
 
 
+_METHOD = re.compile(r"\b(strategy|approach|technique|method|(?:main|key) idea)\b", re.I)
+_METHOD_STATEMENT = re.compile(
+    r"\b(?:our|the|a) (?:main |key |basic )?(strategy|approach|technique|method|idea) (?:is|was|consists)\b"
+)
+
+
+def _method_passages(query: str, index: VectorIndex, store: DocumentStore, source: str,
+                     terms: set[str]) -> list[str]:
+    """Pair an explicit method statement with the nearby goal it applies to."""
+    request = _METHOD.search(query)
+    if not request or len(terms) < 2:
+        return []
+    target = request[1].casefold().split()[-1]
+    candidates = set(index.pdf_keyword_ids(store, target, 12, source))
+    if not candidates:
+        return []
+    rows = store.pdf_passage_texts(source)
+    matches = []
+    for pos, (cid, text) in enumerate(rows):
+        if cid not in candidates:
+            continue
+        normalized = " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+        if not any(m[1] == target for m in _METHOD_STATEMENT.finditer(normalized)):
+            continue
+        if len(terms.intersection(_terms(normalized))) >= 2:
+            matches.append([cid])
+        elif pos:
+            prev, intro = rows[pos - 1]
+            if prev in index.chunk_ids and len(terms.intersection(_terms(intro))) >= 2:
+                matches.append([prev, cid])
+    return matches[0] if len(matches) == 1 else []
+
+
+def _term_source(definition: Chunk, terms: set[str], index: VectorIndex, store: DocumentStore) -> str | None:
+    """Look for a repeated acronym's explicit expansion in the same document."""
+    counts = Counter(re.findall(r"\b[A-Z]{3,8}\b", definition.text))
+    names = [name for name, n in counts.most_common(3) if n > 1]
+    if not names:
+        return None
+    ids = index.pdf_keyword_ids(store, " ".join(names), 36, definition.source_id)
+    expansions = {}
+    for chunk in store.get_chunks_by_ids(ids):
+        for match in re.finditer(r"\(\s*([A-Z]{3,8})\s*\)", chunk.text):
+            name = match[1]
+            if name not in names:
+                continue
+            words = _terms(chunk.text[max(0, match.start() - 160):match.start()])[-len(name):]
+            if "".join(w[0] for w in words) != name.lower():
+                continue
+            if name.lower() in terms or terms.intersection(words):
+                expansions.setdefault(tuple(words), chunk.id)
+    return next(iter(expansions.values())) if len(expansions) == 1 else None
+
+
 def supporting_passages(query: str, index: VectorIndex, store: DocumentStore, dense: list[str],
                         source_id: str | None) -> dict[str, str]:
-    """One scoped follow-up per leading paper. Keep real chunk IDs for filtering and citations."""
+    """Reserve supporting evidence from a single paper, keeping original IDs for citations."""
+    if ids := reference_passages(query, index, store, source_id):
+        return dict.fromkeys(ids, "reference")
     if section := index.pdf_section(store, query, source_id):
         return {section: "section"}
     if not _EXPLANATION.search(query):
@@ -59,7 +117,12 @@ def supporting_passages(query: str, index: VectorIndex, store: DocumentStore, de
         score, definition = max(((_definition_score(c.text, subject), c) for c in candidates),
                                 default=(0, None), key=lambda item: item[0])
         if score and definition:
-            return {lead.id: "overview", definition.id: "definition"}
+            matches = {lead.id: "overview", definition.id: "definition"}
+            if term := _term_source(definition, terms, index, store):
+                matches.setdefault(term, "term")
+            for cid in _method_passages(query, index, store, lead.source_id, terms):
+                matches.setdefault(cid, "method")
+            return matches
         if len(seen) == 2:
             break
     return {}
@@ -70,12 +133,19 @@ def prioritize_passages(ranked: list[tuple[Chunk, float]],
     """Preserve explicit locations and a bounded amount of complementary evidence after filtering."""
     # The original question precedes its subquestions, which often drop a qualifier.
     selected = {}
+    references = []
+    methods = []
     for chunk, _ in retrieved:
         role = getattr(chunk, "pdf_match", None)
-        if role in {"section", "definition", "overview"}:
+        if role == "reference":
+            references.append(chunk.id)
+        elif role == "method":
+            methods.append(chunk.id)
+        elif role in {"section", "definition", "overview", "term"}:
             selected.setdefault(role, chunk.id)
-    if not selected:
+    if not selected and not references:
         return ranked
-    priority = [selected.get("section"), ranked[0][0].id, selected.get("definition"), selected.get("overview")]
+    priority = [*references, selected.get("section"), ranked[0][0].id, selected.get("definition"),
+                selected.get("overview"), selected.get("term"), *methods[:2]]
     order = {cid: i for i, cid in enumerate(dict.fromkeys(priority))}
     return sorted(ranked, key=lambda item: order.get(item[0].id, len(order)))

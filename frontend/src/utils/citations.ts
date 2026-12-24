@@ -8,6 +8,10 @@ const fencedCode = /^ {0,3}(?<fence>`{3,}|~{3,})(?![`~])[^\n]*\n[\s\S]*?(?:^ {0,
 const inlineCode = /(?<![\\`])(?<ticks>`+)(?!`)[\s\S]*?(?<!`)\k<ticks>(?!`)/
 const math = /(?<!\\)\$\$[^$]*\$\$|(?<!\\)\$(?:\\.|[^$\\\n])+\$|\\\((?:[^\\]|\\(?![()]))*\\\)|\\\[(?:[^\\]|\\(?![[\]]))*\\\]/
 export const markdownLiterals = new RegExp([fencedCode, inlineCode, math].map(pattern => pattern.source).join('|'), 'gm')
+// A quotation may contain the paper's own numbered bibliography references.
+// Keep these delimiters in sync with _QUOTATION in backend/utils/context.py.
+const quotation = /"[^"\n]{4,512}"|“[^”\n]{4,512}”|(?<![\p{L}\p{N}_])'[^'\n]{4,512}'(?![\p{L}\p{N}_])|‘[^’\n]{4,512}’/u
+const citationLiterals = new RegExp([markdownLiterals.source, quotation.source].join('|'), 'gmu')
 
 /** Older saved answers contain only numbered references and their ordered evidence. */
 export function answerCitations({ content, evidence = [], cited_chunk_ids }: Pick<Message, 'content' | 'evidence' | 'cited_chunk_ids'>) {
@@ -15,7 +19,7 @@ export function answerCitations({ content, evidence = [], cited_chunk_ids }: Pic
   const indices = new Set<number>()
   if (!evidence.length || !content.includes('[')) return { text: content, indices }
 
-  const literals = content.matchAll(markdownLiterals)
+  const literals = content.matchAll(citationLiterals)
   let literal = literals.next().value
   let adjacentMarkerEnd = -1
   const text = content.replace(markerPattern, (marker, numbers: string, offset: number) => {
@@ -35,4 +39,23 @@ export function answerCitations({ content, evidence = [], cited_chunk_ids }: Pic
     }).join(' ')
   })
   return { text, indices }
+}
+
+function wordPart(char: string): boolean {
+  return /[\p{L}\p{N}\p{M}_]/u.test(char) && !/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(char)
+}
+
+// Match the backend's quote boundaries when displaying previously saved evidence.
+export function cutsToken(text: string | string[], index: number): boolean {
+  if (index <= 0 || index >= text.length) return false
+  // PDF matches use UTF-16 offsets. Saved excerpts use arrays of Unicode code points.
+  const [left, before = ''] = Array.from(text.slice(Math.max(0, index - 4), index)).reverse()
+  const [right, after = ''] = Array.from(text.slice(index, index + 4))
+  const digit = /\p{Nd}/u
+  if (wordPart(left) && wordPart(right)) return true
+  if ('-‐‑'.includes(left) && wordPart(before) && wordPart(right)) return true
+  if ('-‐‑'.includes(right) && wordPart(left) && wordPart(after)) return true
+  if ('+-−'.includes(left) && (digit.test(right) || right === '.' && digit.test(after))) return true
+  return ('.,'.includes(left) && digit.test(right) && (left === '.' || digit.test(before)))
+    || (digit.test(left) && '.,'.includes(right) && digit.test(after))
 }
