@@ -25,8 +25,8 @@ function documentCoverage({ evidence = [], context_passage_count: count, coverag
   const reached = new Set(evidence.slice(0, count).map(chunk => chunk.source)).size
   if (reached > total) return null
   if (!total) return 'No eligible documents.'
-  const label = `${reached} of ${total} document${total === 1 ? '' : 's'} reached the model.`
-  return reached < total ? label + ' The answer may miss findings from documents left out.' : label
+  const label = `The model received text from ${reached} of ${total} document${total === 1 ? '' : 's'}.`
+  return reached < total ? label + ' Ask about a missing document by name.' : label
 }
 
 export default function MessageBubble({ message, onViewGraph, exampleSource }: Props) {
@@ -38,9 +38,10 @@ export default function MessageBubble({ message, onViewGraph, exampleSource }: P
   const { text, indices: cited } = answerCitations(message)
   const evidence = message.evidence ?? []
   const coverage = !exampleSource && documentCoverage(message)
-  const passageLabel = !exampleSource && message.context_passage_count != null
-    ? `${evidence.length} retrieved · ${message.context_passage_count} sent to model`
-    : `${evidence.length} ${exampleSource ? 'prepared' : 'retrieved'} passage${evidence.length === 1 ? '' : 's'}`
+  const passages = evidence.length === 1 ? 'passage' : 'passages'
+  const sourceLabel = exampleSource
+    ? `${evidence.length} prepared ${passages} · ${cited.size} cited`
+    : `Sources · ${cited.size} ${cited.size === 1 ? 'citation' : 'citations'}`
   const hops = message.hops?.length ?? 0
   const openCitation = (index: number) => {
     if (exampleSource) exampleSource(index).open()
@@ -67,7 +68,7 @@ export default function MessageBubble({ message, onViewGraph, exampleSource }: P
           <button type="button" className="answer-evidence-toggle" aria-expanded={showEvidence}
             aria-controls={evidenceId} onClick={() => setShowEvidence(value => !value)}>
             <span aria-hidden="true">{showEvidence ? '▾' : '▸'}</span>
-            {passageLabel} · {cited.size} cited
+            {sourceLabel}
           </button>
         )}
         {onViewGraph && (
@@ -87,6 +88,10 @@ export default function MessageBubble({ message, onViewGraph, exampleSource }: P
 
       {evidence.length > 0 && (
         <div id={evidenceId} className="reader-evidence" hidden={!showEvidence}>
+          {showEvidence && !exampleSource && <p>
+            {evidence.length} {passages} found
+            {message.context_passage_count != null && ` · ${message.context_passage_count} sent to the model`}
+          </p>}
           {showEvidence && evidence.map((chunk, index) => (
             <EvidenceChip key={chunk.id} chunk={chunk} index={index} cited={cited.has(index)} exampleSource={exampleSource?.(index)}
               expanded={expandedChips.has(index)} onExpandedChange={expanded => setChipExpanded(index, expanded)} />

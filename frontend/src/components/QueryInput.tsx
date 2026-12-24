@@ -21,17 +21,17 @@ interface Props {
 }
 
 const ROUTING_LABELS: Record<RoutingMode, string> = {
-  auto: 'Auto',
-  dense: 'Dense',
+  auto: 'Automatic',
+  dense: 'Text',
   graph: 'Graph',
-  hybrid: 'Hybrid',
+  hybrid: 'Text + graph',
 }
 
 const PDF_RANKING: Record<PdfRanking, { label: string; description: string }> = {
-  auto: { label: 'Auto', description: 'Favors other papers for close matches or when you ask to compare.' },
-  relevance: { label: 'Relevance', description: 'Picks the highest-scoring passages, even from the same paper.' },
-  balanced: { label: 'Balanced', description: 'Favors passages from different papers when scores are close.' },
-  all: { label: 'All documents', description: 'Tries to include one passage per document within the limits.' },
+  auto: { label: 'Automatic', description: 'By default, LuminRAG picks the best matches for your question.' },
+  all: { label: 'All documents', description: 'LuminRAG will try to include a passage from each document.' },
+  relevance: { label: 'Relevance', description: 'Use the closest matches, even when they come from one document.' },
+  balanced: { label: 'Balanced', description: 'Favor different documents when passages are equally relevant.' },
 }
 
 const ANSWER_MODES = [
@@ -53,6 +53,7 @@ export default function QueryInput({
   const panelRef = useRef<HTMLDivElement>(null)
   const baseId = useId()
   const optionsPanelId = baseId + '-options'
+  const sourceHintId = baseId + '-source-hint'
   const routingId = baseId + '-routing'
   const pdfRankingId = baseId + '-pdf-ranking'
   const relevancyId = baseId + '-relevancy'
@@ -82,15 +83,16 @@ export default function QueryInput({
       const button = anchor.getBoundingClientRect()
       const composer = form.getBoundingClientRect()
       const above = button.top - top - 12
-      const below = bottom - button.bottom - 12
-      const openAbove = above >= panel.scrollHeight + 2 || above >= below
-      panel.style.top = openAbove ? 'auto' : button.bottom - composer.top + 6 + 'px'
+      const below = bottom - composer.bottom - 12
+      const openAbove = below < panel.scrollHeight + 2 && above >= below
+      panel.style.top = openAbove ? 'auto' : 'calc(100% + 6px)'
       panel.style.bottom = openAbove ? composer.bottom - button.top + 6 + 'px' : 'auto'
       panel.style.maxHeight = Math.max(0, openAbove ? above : below) + 'px'
     }
     place()
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(place)
     observer?.observe(form)
+    for (const child of panel.children) observer?.observe(child)
     container?.addEventListener('scroll', place)
     window.addEventListener('resize', place)
     viewport?.addEventListener('resize', place)
@@ -146,8 +148,12 @@ export default function QueryInput({
     }
   }
   const activeChips = []
+  if (pdfRanking !== 'auto') activeChips.push({
+    label: PDF_RANKING[pdfRanking].label,
+    remove: () => onOptionsChange({ ...options, pdfRanking: 'auto' }),
+  })
   if (routingMode !== 'auto') activeChips.push({
-    label: ROUTING_LABELS[routingMode] + ' routing',
+    label: ROUTING_LABELS[routingMode] + ' search',
     remove: () => onOptionsChange({ ...options, routingMode: 'auto' }),
   })
   if (relevancyPercent > 0) activeChips.push({
@@ -155,10 +161,9 @@ export default function QueryInput({
     remove: () => onOptionsChange({ ...options, minRelevancy: undefined }),
   })
   if (maxSources !== undefined) activeChips.push({
-    label: 'Max ' + maxSources + (maxSources === 1 ? ' source' : ' sources'),
+    label: 'Max ' + maxSources + (maxSources === 1 ? ' passage' : ' passages'),
     remove: () => onOptionsChange({ ...options, maxSources: undefined }),
   })
-  const hasActiveOptions = activeChips.length > 0 || pdfRanking !== 'auto'
 
   return (
     <form
@@ -215,7 +220,7 @@ export default function QueryInput({
               <button
                 ref={optionsTriggerRef}
                 type="button"
-                className={`reader-options-trigger${hasActiveOptions ? ' reader-options-trigger--active' : ''}`}
+                className={`reader-options-trigger${activeChips.length ? ' reader-options-trigger--active' : ''}`}
                 aria-expanded={showOptions}
                 aria-controls={optionsPanelId}
                 onClick={() => setShowOptions(!showOptions)}
@@ -225,7 +230,7 @@ export default function QueryInput({
                   <circle cx="6" cy="4.5" r="1.5" fill="var(--surface)" stroke="currentColor" strokeWidth="1.35" />
                   <circle cx="10.5" cy="11.5" r="1.5" fill="var(--surface)" stroke="currentColor" strokeWidth="1.35" />
                 </svg>
-                <span>Options</span>
+                <span>Sources</span>
               </button>
 
               {showOptions && (
@@ -234,41 +239,51 @@ export default function QueryInput({
                   ref={panelRef}
                   className="reader-options-panel"
                   role="region"
-                  aria-label="Query options"
+                  aria-label="Source options"
                 >
-                  <div className="reader-options-row">
-                    <label htmlFor={routingId}>Routing</label>
-                    <select id={routingId} className="reader-select" value={routingMode}
-                      onChange={(event) => onOptionsChange({ ...options, routingMode: event.target.value as RoutingMode })}>
-                      {Object.entries(ROUTING_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-                    </select>
-                  </div>
-                  <div className="reader-options-row reader-options-row--ranking">
-                    <label htmlFor={pdfRankingId}>PDF ranking</label>
-                    <select id={pdfRankingId} className="reader-select" value={pdfRanking} aria-describedby={pdfRankingId + '-hint'}
-                      onChange={(event) => onOptionsChange({ ...options, pdfRanking: event.currentTarget.value as PdfRanking })}>
-                      {Object.entries(PDF_RANKING).map(([value, { label }]) => <option key={value} value={value}>{label}</option>)}
-                    </select>
-                    <span id={pdfRankingId + '-hint'} className="reader-options-hint" aria-live="polite">
+                  <label className="reader-all-documents">
+                    <span id={baseId + '-all'}>Include all documents</span>
+                    <input type="checkbox" aria-labelledby={baseId + '-all'} aria-describedby={sourceHintId}
+                      checked={pdfRanking === 'all'}
+                      onChange={event => onOptionsChange({ ...options, pdfRanking: event.currentTarget.checked ? 'all' : 'auto' })} />
+                    <span id={sourceHintId} className="reader-options-hint" aria-live="polite">
                       {PDF_RANKING[pdfRanking].description}
                     </span>
-                  </div>
-                  <div className="reader-options-row reader-options-row--range">
-                    <div className="reader-options-range-head">
-                      <label htmlFor={relevancyId}>Min relevance</label>
-                      <span className="reader-options-value">{relevancyLabel}</span>
+                  </label>
+                  <details className="reader-advanced">
+                    <summary>Advanced</summary>
+                    <div className="reader-options-row">
+                      <label htmlFor={routingId}>Search method</label>
+                      <select id={routingId} className="reader-select" value={routingMode}
+                        onChange={(event) => onOptionsChange({ ...options, routingMode: event.target.value as RoutingMode })}>
+                        {Object.entries(ROUTING_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                      </select>
                     </div>
-                    <input id={relevancyId} type="range" className="reader-range" min={0} max={100} step={5}
-                      value={relevancyPercent} aria-valuetext={relevancyLabel}
-                      onChange={(event) => onOptionsChange({ ...options, minRelevancy: event.currentTarget.valueAsNumber / 100 })} />
-                  </div>
-                  <div className="reader-options-row">
-                    <label htmlFor={maxSourcesId}>Max sources</label>
-                    <input id={maxSourcesId} type="number" className="reader-number-input" inputMode="numeric"
-                      min={1} max={50} step={1} placeholder="Any" value={maxSources ?? ''}
-                      onChange={handleMaxSourcesChange}
-                      onKeyDown={(event) => { if (event.key === 'Enter') event.preventDefault() }} />
-                  </div>
+                    {pdfRanking !== 'all' && <div className="reader-options-row">
+                      <label htmlFor={pdfRankingId}>Passage ranking</label>
+                      <select id={pdfRankingId} className="reader-select" value={pdfRanking} aria-describedby={sourceHintId}
+                        onChange={(event) => onOptionsChange({ ...options, pdfRanking: event.currentTarget.value as PdfRanking })}>
+                        {(['auto', 'relevance', 'balanced'] as const).map(value =>
+                          <option key={value} value={value}>{PDF_RANKING[value].label}</option>)}
+                      </select>
+                    </div>}
+                    <div className="reader-options-row reader-options-row--range">
+                      <div className="reader-options-range-head">
+                        <label htmlFor={relevancyId}>Minimum relevance</label>
+                        <span className="reader-options-value">{relevancyLabel}</span>
+                      </div>
+                      <input id={relevancyId} type="range" className="reader-range" min={0} max={100} step={5}
+                        value={relevancyPercent} aria-valuetext={relevancyLabel}
+                        onChange={(event) => onOptionsChange({ ...options, minRelevancy: event.currentTarget.valueAsNumber / 100 })} />
+                    </div>
+                    <div className="reader-options-row">
+                      <label htmlFor={maxSourcesId}>Max passages</label>
+                      <input id={maxSourcesId} type="number" className="reader-number-input" inputMode="numeric"
+                        min={1} max={50} step={1} placeholder="Any" value={maxSources ?? ''}
+                        onChange={handleMaxSourcesChange}
+                        onKeyDown={(event) => { if (event.key === 'Enter') event.preventDefault() }} />
+                    </div>
+                  </details>
                 </div>
               )}
             </div>

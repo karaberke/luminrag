@@ -17,8 +17,8 @@ import re
 MAX_DOCUMENT_SOURCES = 4
 _MAX_QUESTION_CHARS = 2000
 
-_CONTAINERS = r"(?:papers|documents|docs|articles|files|readings)"
-_SINGULAR = r"(?:paper|document|article|file|reading)"
+_CONTAINERS = r"(?:papers|documents|docs|articles|(?:pdf\s+)?files|readings|pdfs)"
+_SINGULAR = r"(?:paper|document|doc|article|(?:pdf\s+)?file|reading|pdf)"
 _DETERMINER = r"(?:of\s+)?(?:the\s+|these\s+|those\s+)?(?:\w+\s+)?"
 
 # Documents are explicit containers; a comparison or summary cue is required.
@@ -43,15 +43,35 @@ _CITE_RE = re.compile(r"\bcit(?:e|es|ed|ing|ation|ations)\b")
 _PAIR_WORDS = frozenset({"both", "two", "2"})
 _THREE_WORDS = frozenset({"three", "3"})
 _ALL_DOCUMENTS = re.compile(
-    r"\b(?:all|every)\s+(?:of\s+)?(?:(?:my|the|these|those|our|your|uploaded|provided|selected|\d+|"
-    r"two|three|four|five|six|seven|eight|nine|ten)\s+){0,3}(?:"
-    + _CONTAINERS + "|" + _SINGULAR + r"|sources?\b(?!\s+of\b))\b"
+    r"\b(?:(?:all(?:\s+of)?|each\s+of)\s+(?:(?:my|the|these|those|our|your|uploaded|provided|selected|\d+|"
+    r"two|three|four|five|six|seven|eight|nine|ten)\s+){0,3}(?:" + _CONTAINERS + r"|sources(?!\s+of\b))"
+    r"|(?:every|each)\s+(?:(?:uploaded|provided|selected)\s+)?(?:" + _SINGULAR + r"|source(?!\s+of\b)))\b"
 )
+_SEARCH_FILES = re.compile(
+    r"\b(?:use|using|include|read|check|review|scan|consult|search|across|(?:look|go|search)\s+through|"
+    r"(?:look|search)\s+in)\s+$"
+)
+_FILES_REPORT = re.compile(
+    r"\s+(?:discuss(?:es)?|(?:say|report|mention|describe|show|recommend|conclude|suggest|explain|cover|agree)s?)\b"
+)
+_NEGATED = re.compile(
+    r"(?:\b(?:not|never|without|avoid|skip|ignore|except|exclude)|n['’]t)\s+(?:\w+\s+){0,3}$"
+)
+_EXCEPTION = re.compile(r"(?:\s*,\s*|\s+)(?:except|excluding|other\s+than|apart\s+from)\b")
+
+
+def _excludes_files(q: str, scope: re.Match[str]) -> bool:
+    return bool(_NEGATED.search(q, 0, scope.start()) or _EXCEPTION.match(q, scope.end()))
 
 
 def requests_all_documents(question: str | None) -> bool:
+    """Recognize explicit requests to search or discuss the whole collection."""
     q = (question or "")[:_MAX_QUESTION_CHARS].lower()
-    return bool(_ALL_DOCUMENTS.search(q) and (_COMPARE_RE.search(q) or _CITE_RE.search(q)))
+    scope = _ALL_DOCUMENTS.search(q)
+    if not scope or _excludes_files(q, scope):
+        return False
+    return bool(_COMPARE_RE.search(q) or _CITE_RE.search(q)
+                or _SEARCH_FILES.search(q, 0, scope.start()) or _FILES_REPORT.match(q, scope.end()))
 
 
 def all_documents(question: str | None, config: dict) -> bool:
@@ -64,7 +84,13 @@ def multi_document_source_limit(question: str | None) -> int:
     if not question:
         return 0
     q = question[:_MAX_QUESTION_CHARS].lower()
-    compare = _COMPARE_RE.search(q) is not None
+    compare = _COMPARE_RE.search(q)
+    cue = compare or _CITE_RE.search(q)
+    if not cue or _NEGATED.search(q, 0, cue.start()):
+        return 0
+    scope = _ALL_DOCUMENTS.search(q)
+    if scope and _excludes_files(q, scope):
+        return 0
     if compare:
         if _PAIR_RE.search(q):
             return 2
@@ -72,15 +98,14 @@ def multi_document_source_limit(question: str | None) -> int:
             return 3
         if _MANY_RE.search(q):
             return MAX_DOCUMENT_SOURCES
-    if compare or _CITE_RE.search(q):
-        match = _SOURCES_RE.search(q)
-        if match:
-            words = {match.group(1), match.group(2)}
-            if words & _PAIR_WORDS:
-                return 2
-            if words & _THREE_WORDS:
-                return 3
-            return MAX_DOCUMENT_SOURCES
+    match = _SOURCES_RE.search(q)
+    if match:
+        words = {match.group(1), match.group(2)}
+        if words & _PAIR_WORDS:
+            return 2
+        if words & _THREE_WORDS:
+            return 3
+        return MAX_DOCUMENT_SOURCES
     return 0
 
 

@@ -35,11 +35,13 @@ Hosted ingestion rejects PDFs longer than 500 pages. Search can find a passage o
 
 The text search combines vector similarity with local SQLite BM25 matches using reciprocal rank fusion. It normally sends five candidates to the reranker. A matching section heading can reserve one of those places. The heading stays separate from quoted text and its offsets. Set `vector_retriever.pdf_keyword_search` to `false` to disable BM25. The disposable keyword index falls back to vector search when SQLite lacks FTS5 or the 64 MiB indexing limit is exceeded.
 
-Choose **Options → PDF ranking** or set `pdf_ranking` on a query. Ranking applies after the minimum relevance filter and before the passage cap.
+Automatic search is the default. **Sources → Include all documents** asks for evidence from each file. Remove the **All documents** label above the question box to return to automatic selection. **Sources → Advanced** contains the search method, minimum relevance and passage limit. When **Include all documents** is off, **Passage ranking** also lets you adjust how matches are ordered.
+
+The API accepts `pdf_ranking` on each query. Ranking applies after the minimum relevance filter and before the passage cap.
 
 | Choice | Value | Selection |
 | --- | --- | --- |
-| Auto | `auto` | Balances close PDF matches and gives priority to distinct documents for comparisons. Requests to compare or summarize all documents use All documents. |
+| Automatic | `auto` | Balances close PDF matches and gives priority to distinct documents for comparisons. Questions like “What does each paper say?” and “Search all my PDFs for the definition” request coverage of every document. |
 | Relevance | `relevance` | Uses the reranker’s score order even if the same document appears repeatedly. |
 | Balanced | `balanced` | Keeps the leader and lets a new PDF pass a repeated one when the scores differ by at most 0.02. |
 | All documents | `all` | Looks for one passage from each document before filling spare slots. A search with a vector index can include files that lack graph links. |

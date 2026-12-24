@@ -98,7 +98,7 @@
   font-size: 14px;
 }
 .reader-select { appearance: auto; }
-.reader-options-panel .reader-select { width: 7.2em; }
+.reader-options-panel .reader-select { width: auto; max-width: 100%; }
 .reader-select option { background: var(--surface); color: var(--ink); }
 .reader-menu-item { justify-content: flex-start; width: 100%; text-align: left; }
 .reader-menu-item-danger, .reader-alert { color: var(--danger); }
@@ -146,16 +146,26 @@
 .reader-options-trigger { min-height: 34px; padding: 4px 8px; color: var(--muted-ink); }
 .reader-options-trigger--active { color: var(--moss); }
 .reader-options-panel {
-  left: clamp(0px, calc(100% - 260px), 8rem);
+  left: clamp(0px, calc(100% - 296px), 8rem);
   bottom: calc(100% + 6px);
-  width: min(260px, 100%);
+  width: min(296px, 100%);
   padding: 2px 14px;
 }
-.reader-options-row { justify-content: space-between; padding: 10px 0; font-size: 13px; }
-.reader-options-row + .reader-options-row { border-top: 1px solid var(--line); }
-.reader-options-row--ranking { flex-wrap: wrap; gap: 5px 4px; }
-.reader-options-row--ranking .reader-select { width: auto; max-width: 100%; }
-.reader-options-hint { flex-basis: 100%; font-size: 12px; line-height: 1.45; color: var(--muted-ink); }
+.reader-all-documents {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 5px 10px;
+  padding-block: 13px;
+  font-size: 14px;
+  font-weight: 550;
+  cursor: pointer;
+}
+.reader-all-documents input { width: 18px; height: 18px; accent-color: var(--moss); cursor: pointer; }
+.reader-options-hint { grid-column: 1 / -1; font-size: 13px; font-weight: 400; line-height: 1.45; color: var(--muted-ink); }
+.reader-advanced { border-top: 1px solid var(--line); }
+.reader-advanced summary { padding-block: 12px; font-size: 14px; color: var(--moss); cursor: pointer; }
+.reader-options-row { flex-wrap: wrap; justify-content: space-between; padding: 7px 0; border-top: 1px solid var(--line); font-size: 13px; }
 .reader-options-row--range { flex-direction: column; align-items: stretch; }
 .reader-options-range-head { justify-content: space-between; }
 .reader-options-value { color: var(--muted-ink); font-variant-numeric: tabular-nums; }

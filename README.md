@@ -56,7 +56,7 @@ To work with your own files, follow these steps.
 ## Usage
 
 - **Check an answer.** The default **Fast** mode skips the extra verification pass. **Thorough** checks the answer against the retrieved passages and withholds it if the check finds unsupported claims. Read the cited text yourself, especially when a quote matters.
-- **Choose how to search.** Open **Options → Routing** to change the default, **Auto**. **Dense** finds passages similar in meaning to your question. **Graph** follows links between concepts. **Hybrid** uses both.
+- **Ask across your files.** LuminRAG picks relevant passages automatically. Ask “What does each paper say about this?” or select **Sources → Include all documents** to look for evidence in every file. The answer shows how many documents contributed text.
 - **Explore the graph.** Follow a highlighted path from a topic to its supporting material. Turn on editing to connect concepts, merge duplicates, or add notes with Markdown, LaTeX, and `[[wikilinks]]`. You can undo and redo edits.
 - **Move your work.** Export a `.lumin` backup before switching devices or clearing browser data. The backup includes your files, graph, and chats. You’ll reconnect your provider after importing it.
 
