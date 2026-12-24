@@ -55,8 +55,9 @@ To work with your own files, follow these steps.
 
 ## Usage
 
-- **Check an answer.** The default **Fast** mode skips the extra verification pass. **Thorough** checks the answer against the retrieved passages and withholds it if the check finds unsupported claims. Read the cited text yourself, especially when a quote matters.
-- **Ask across your files.** LuminRAG picks relevant passages automatically. Ask “What does each paper say about this?” or select **Sources → Include all documents** to look for evidence in every file. The answer shows how many documents contributed text.
+- **Choose a model.** Click the model name below the question box. Pick a suggestion or search **More models**. Your choice applies to the next questions in this tab. To change the default, open **AI settings → Customize models**.
+- **Check an answer.** Turn on **Sources → Verify answers** to check the draft against the retrieved passages. This takes longer and uses more tokens. If the check still finds unsupported claims, LuminRAG withholds the draft. A matching PDF section or definition stays available as a link.
+- **Ask across your files.** LuminRAG picks relevant passages automatically. Ask “What does each paper say about this?” or select **Sources → Include all documents** to look for one passage per file before taking more from the same file. The answer may cite fewer files.
 - **Explore the graph.** Follow a highlighted path from a topic to its supporting material. Turn on editing to connect concepts, merge duplicates, or add notes with Markdown, LaTeX, and `[[wikilinks]]`. You can undo and redo edits.
 - **Move your work.** Export a `.lumin` backup before switching devices or clearing browser data. The backup includes your files, graph, and chats. You’ll reconnect your provider after importing it.
 
@@ -73,7 +74,7 @@ flowchart LR
     C --> E
     D --> E
     E --> F[Answer with source citations]
-    E --> G[Thorough mode: Self-RAG checks]
+    E --> G[Verify answers]
     G --> F
     F --> H[Read the evidence and explore the graph]
 ```

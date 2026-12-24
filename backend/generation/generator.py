@@ -290,14 +290,16 @@ def generate(
             revised = None
             if match and not context.figure_labels and not use_evidence_draft:
                 revised = _revise_explanation(question, context, answer, reflection.reasoning, cfg, config)
-            answer = UNSUPPORTED_ANSWER
-            cited_ids = []
-            citations = []
             if revised:
                 output, reflection = revised
                 answer = output.answer
                 cited_ids = context.cited_chunk_ids(answer)
                 citations = context.verified_quotes(output.citations, cited_ids, answer=answer)
+            else:
+                answer = (f"I couldn't verify a full explanation. You can review this passage [{match}]."
+                          if match else UNSUPPORTED_ANSWER)
+                cited_ids = context.cited_chunk_ids(answer) if match else []
+                citations = []
 
     logger.debug(
         f"Generated answer ({len(answer)} chars) — "

@@ -153,10 +153,15 @@ export default function App() {
 
   useEffect(() => {
     let disposed = false
+    const settings = () => {
+      const { provider, key, smartModel } = getLlmSettings()
+      setProviderReady(!!key)
+      const answerModel = key || provider === 'ollama' ? { provider, id: smartModel } : undefined
+      setQuerySettings(previous => ({ ...previous, answerModel }))
+    }
     loadLlmSettings().then(() => finishOpenRouterConnection()).then(() => {
-      if (!disposed) setProviderReady(!!getLlmSettings().key)
+      if (!disposed) settings()
     }).catch((error) => { if (!disposed) { setStorageError(errorMessage(error)); setSettingsOpen(true) } })
-    const settings = () => { setProviderReady(!!getLlmSettings().key) }
     const failure = (event: Event) => setStorageError(String((event as CustomEvent).detail))
     const save = (event: Event) => scheduleWorkspaceSave((event as CustomEvent<string>).detail)
     const source = (event: Event) => {
@@ -674,6 +679,7 @@ export default function App() {
   const populated = hasMaterials || hasGraphNodes || suggestions.length > 0
   const composer = <QueryInput
     onSubmit={handleQuery}
+    onConnect={() => setSettingsOpen(true)}
     options={querySettings}
     onOptionsChange={setQuerySettings}
     loading={loading || !isReady || needsProvider}

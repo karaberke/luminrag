@@ -33,7 +33,7 @@ Answer generation returns Markdown and supporting quotes in the same provider ca
 
 Hosted ingestion rejects PDFs longer than 500 pages. Search can find a passage on any indexed page. The default graph pass collects up to 80 passages, alternating among equally specific concepts. With PDFs and an index available, automatic graph questions also search the text. A uniquely named paper can use a scoped text search. Choosing Graph manually keeps retrieval within the graph.
 
-The text search combines vector similarity with local SQLite BM25 matches using reciprocal rank fusion. It normally sends five candidates to the reranker. A matching section heading can reserve one of those places. The heading stays separate from quoted text and its offsets. Set `vector_retriever.pdf_keyword_search` to `false` to disable BM25. The disposable keyword index falls back to vector search when SQLite lacks FTS5 or the 64 MiB indexing limit is exceeded.
+The text search combines vector similarity with local SQLite BM25 matches using reciprocal rank fusion. By default the text search passes up to twelve candidates to the reranker for automatic PDF searches and five for ordinary text. A matching section heading can reserve one of those places. The heading stays separate from quoted text and its offsets. Set `vector_retriever.pdf_keyword_search` to `false` to disable BM25. The disposable keyword index falls back to vector search when SQLite lacks FTS5 or the 64 MiB indexing limit is exceeded.
 
 Automatic search is the default. **Sources → Include all documents** asks for evidence from each file. Remove the **All documents** label above the question box to return to automatic selection. **Sources → Advanced** contains the search method, minimum relevance and passage limit. When **Include all documents** is off, **Passage ranking** also lets you adjust how matches are ordered.
 
@@ -50,14 +50,15 @@ All documents uses the multi-document budget and shows how many files contribute
 
 The concept list renders equations. When the interactive renderer cannot load, the explorer draws a simpler map of the current page. **View in source** opens the cited PDF page with the saved passage collapsed when the original is available. Repeated or ambiguous quotes retain the reported page range unless the surrounding passage resolves the location.
 
-Fast answers carry `verification_status: skipped`; failed verification calls carry
+**Sources → Verify answers** switches the API from `fast` (default) to `thorough`.
+Fast answers carry `verification_status: skipped`. Failed verification calls carry
 `unavailable`. Neither displays positive verification badges. Thorough mode
 withholds an answer when its source check reports unsupported factual claims.
 For a matching PDF definition or numbered section, Thorough can request one
 shorter revision and verify it again against the same evidence. This can add
 two provider requests when the first source check fails. Fast skips this retry.
-An AI review can still miss errors; exact quote matching verifies a quote's
-location, not the truth of every statement in the answer.
+When a draft is withheld, the matching passage is still linked for inspection.
+An AI review can still miss errors. Exact quote matching only verifies the location of a quote.
 
 Automatic PDF search checks the indexed vocabulary for unambiguous adjacent
 letter swaps in long words. The original question and quoted passages stay intact.
@@ -169,7 +170,9 @@ Send `Tus-Resumable: 1.0.0` on file HEAD and PATCH requests. A 409 on PATCH mean
 
 Open **AI settings → Customize models** to refresh the provider list. Anthropic and OpenAI list the models accessible to the supplied key. OpenRouter and Ollama Cloud publish public catalogs. Local Ollama lists chat models installed on the configured server. OpenRouter catalog results can be reused for five minutes. Saved model IDs and private configuration overrides take precedence over the bundled recommendations.
 
-Fast models handle routing, extraction and verification. Smart models generate answers. Both the web app and server read the [recommended model IDs](../frontend/src/utils/modelDefaults.json).
+The processing model (`fastModel`) handles routing, extraction and verification. The default answer model (`smartModel`) generates answers. Both the web app and server read the [recommended model IDs](../frontend/src/utils/modelDefaults.json).
+
+Click the model name below the question box to choose another answer model from the connected provider. **More models** loads the searchable catalog. The choice takes effect on the next question and lasts until you reload the tab or save AI settings. It only overrides `X-LLM-Model-Smart` on query requests. Uploads keep their original settings. Use **AI settings → Customize models** to save a different default. A self-hosted session using the server's configuration shows **Server default** until you connect a provider in the browser.
 
 The [model check](../.github/workflows/model-catalog.yml) runs on Mondays at 09:23 UTC and supports manual dispatch. Run it locally with `python3 scripts/check_model_catalog.py`. It checks published IDs, looks for newer versions in the same model family and tier, and verifies that the recommended local Ollama tags are available to pull. A failed run identifies a change to review or a catalog it could not read.
 

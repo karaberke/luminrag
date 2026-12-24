@@ -8,9 +8,9 @@ export default function ReflectionBadge({ verdict }: { verdict: ReflectionVerdic
   if (skipped || unavailable) {
     const explanation = unavailable
       ? 'AI verification was unavailable. Check the cited passages before relying on this answer.'
-      : verdict.reasoning && !/fast mode:/i.test(verdict.reasoning)
+      : verdict.reasoning && !/^fast mode/i.test(verdict.reasoning)
         ? verdict.reasoning
-        : 'Fast mode skipped verification. Check the cited passages or use Thorough mode for an AI review.'
+        : 'Check the citations yourself or turn on Verify answers under Sources for future questions.'
     return <details className="answer-verification"><summary>{unavailable ? 'Verification unavailable' : 'Verification skipped'}</summary><p>{explanation}</p></details>
   }
 

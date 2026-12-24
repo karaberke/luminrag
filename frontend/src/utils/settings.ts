@@ -2,6 +2,7 @@ import { db, initializeStorage } from '../storage/db'
 import modelDefaults from './modelDefaults.json'
 
 export type LlmProvider = 'openrouter' | 'anthropic' | 'openai' | 'ollama_cloud' | 'ollama'
+export interface AnswerModel { provider: LlmProvider; id: string }
 export interface LlmSettings { provider: LlmProvider; key: string; fastModel: string; smartModel: string }
 export const PROVIDER_DETAILS: Record<LlmProvider, { name: string; modelsUrl: string }> = {
   openrouter: { name: 'OpenRouter', modelsUrl: 'https://openrouter.ai/models' },

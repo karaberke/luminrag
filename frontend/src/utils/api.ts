@@ -1,5 +1,5 @@
 import { activeWorkspaceId, cachedAssetUrl, initializeStorage, workspaceGeneration } from '../storage/db'
-import { catalogNeedsKey, llmHeaders, loadLlmSettings } from './settings'
+import { catalogNeedsKey, llmHeaders, loadLlmSettings, type AnswerModel } from './settings'
 
 /**
  * Centralised backend access.
@@ -125,6 +125,7 @@ export function onAuthRequired(listener: AuthListener): () => void {
 export interface ApiFetchOptions extends Omit<RequestInit, 'credentials'> {
   /** JSON request body; sets Content-Type automatically. */
   json?: unknown
+  answerModel?: AnswerModel
   /** Don't broadcast 401/403 to auth listeners (used by the auth endpoints themselves). */
   skipAuthCheck?: boolean
   /** Internal: avoid recursive hydrate during status, import and export. */
@@ -186,7 +187,7 @@ async function sendApiRequest(path: string, options: ApiFetchOptions, send: (url
   const requestedWorkspace = options.workspaceId ?? activeWorkspaceId()
   const requestedGeneration = requestedWorkspace ? workspaceGeneration(requestedWorkspace) : undefined
   if (typeof indexedDB !== 'undefined') await Promise.all([initializeStorage(), loadLlmSettings()])
-  const { json, skipAuthCheck = false, skipHydrate = false, workspaceId = requestedWorkspace || activeWorkspaceId(), headers, assertLlmConnection, ...init } = options
+  const { json, skipAuthCheck = false, skipHydrate = false, workspaceId = requestedWorkspace || activeWorkspaceId(), headers, assertLlmConnection, answerModel, ...init } = options
   const finalHeaders = new Headers(headers)
   if (workspaceId) finalHeaders.set('X-Workspace-Id', workspaceId)
   // Catalog requests use only the explicitly selected provider and its draft key.
@@ -195,6 +196,12 @@ async function sendApiRequest(path: string, options: ApiFetchOptions, send: (url
   finalHeaders.delete('X-LLM-Model-Fast')
   finalHeaders.delete('X-LLM-Model-Smart')
   if (isLlmRoute(path)) for (const [key, value] of Object.entries(llmHeaders())) finalHeaders.set(key, value)
+  if (answerModel && path === '/api/query' && init.method === 'POST') {
+    if (finalHeaders.get('X-LLM-Provider') !== answerModel.provider) {
+      throw new ApiError(409, 'Your AI connection changed. Choose a model and try again.')
+    }
+    finalHeaders.set('X-LLM-Model-Smart', answerModel.id)
+  }
   const sessionLogin = path.split('?')[0] === '/api/auth/session' && init.method?.toUpperCase() === 'POST'
   if (finalHeaders.has('X-LLM-Key') || sessionLogin) {
     assertSecureCredentialTransport(path)

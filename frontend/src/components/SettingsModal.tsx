@@ -80,7 +80,7 @@ export default function SettingsModal({ onClose, hosted = true, required = false
       if (!secure) throw new Error('Use HTTPS before entering an API key.')
       if (settings.provider === 'ollama_cloud' && !key) throw new Error('Enter your Ollama Cloud API key to continue.')
       if (hosted && (!key || settings.provider === 'ollama')) throw new Error('Connect OpenRouter, OpenAI, Anthropic or Ollama Cloud to continue.')
-      if (!fastModel || !smartModel) throw new Error('Choose a fast model and a smart model.')
+      if (!fastModel || !smartModel) throw new Error('Choose a processing model and a default answer model.')
       await saveLlmSettings({ ...settings, key, fastModel, smartModel })
       onClose()
     } catch (cause) { setError(errorMessage(cause)) }
@@ -149,13 +149,13 @@ export default function SettingsModal({ onClose, hosted = true, required = false
             {liveModels ? 'Refresh models' : 'Load models'}
           </button>
           {(['fastModel', 'smartModel'] as const).map(field => {
-            const name = field === 'fastModel' ? 'Fast' : 'Smart'
+            const name = field === 'fastModel' ? 'Processing' : 'Default answer'
             const id = settings[field].trim()
             const selected = options.find(model => model.id === id)
             const visible = selected && shownModels.includes(selected)
             return <fieldset key={field}>
               <legend>{name} model</legend>
-              <p>{field === 'fastModel' ? 'Extraction, routing and verification' : 'Answers and explanations'}</p>
+              <p>{field === 'fastModel' ? 'Reads files, routes questions and verifies answers.' : 'You can switch models beside the question box.'}</p>
               <select aria-label={`Choose ${name.toLowerCase()} model`} value={visible ? id : ''}
                 disabled={!shownModels.length} onChange={event => setSettings({ ...settings, [field]: event.target.value })}>
                 <option value="" disabled>{selected && !visible ? modelLabel(selected) : 'Choose a model…'}</option>
@@ -166,8 +166,8 @@ export default function SettingsModal({ onClose, hosted = true, required = false
                 ? <p>This ID isn’t in the current list. Check access or choose a listed model.</p> : null}
             </fieldset>
           })}
-          {lacksVision && <p>This fast model does not accept images. Choose a vision model to caption diagrams and image uploads.</p>}
-          {lacksStructuredOutput && <p>Choose a fast model with JSON output support for reliable extraction.</p>}
+          {lacksVision && <p>This processing model does not accept images. Choose a vision model to caption diagrams and image uploads.</p>}
+          {lacksStructuredOutput && <p>Choose a processing model with JSON output support for reliable extraction.</p>}
           <p><a href={provider.modelsUrl} target="_blank" rel="noreferrer">Check model access and pricing</a></p>
         </div>}
       </details>

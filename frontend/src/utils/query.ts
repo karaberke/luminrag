@@ -1,9 +1,11 @@
 import type { Message, QueryRoutingMode } from '../types'
 import { apiJson } from './api'
+import type { AnswerModel } from './settings'
 
 export type PdfRanking = 'auto' | 'relevance' | 'balanced' | 'all'
 
 export interface QuerySettings {
+  answerModel?: AnswerModel
   routingMode: QueryRoutingMode
   queryMode: 'fast' | 'thorough'
   pdfRanking?: PdfRanking
@@ -22,5 +24,5 @@ export function queryWorkspace(query: string, options: QueryOptions): Promise<Om
   if (options.pdfRanking && options.pdfRanking !== 'auto') body.pdf_ranking = options.pdfRanking
   if (options.maxSources !== undefined) body.max_sources = options.maxSources
   if (options.minRelevancy !== undefined && options.minRelevancy > 0) body.min_relevancy = options.minRelevancy
-  return apiJson('/api/query', { method: 'POST', json: body, signal: options.signal })
+  return apiJson('/api/query', { method: 'POST', json: body, signal: options.signal, answerModel: options.answerModel })
 }

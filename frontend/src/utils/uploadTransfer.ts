@@ -42,7 +42,7 @@ function requireProvider(j: UploadJournal) {
   const name = PROVIDER_DETAILS[expected.provider].name
   if (current.provider !== expected.provider || current.fastModel !== expected.fastModel ||
       current.smartModel !== expected.smartModel || expected.usedKey !== !!current.key) {
-    throw new ConnectionChanged(`Restore your ${name} connection and original Fast and Smart models, then choose Resume to use that account.`)
+    throw new ConnectionChanged(`Restore your ${name} connection and original processing and default answer models in AI settings, then choose Resume.`)
   }
   if (expected.usedKey && (!expected.connectionId || expected.connectionId !== getLlmConnectionId())) {
     throw new ConnectionChanged(`Your ${name} connection changed. Choose Resume to process these files with this tab’s account, or reconnect the original account first.`)

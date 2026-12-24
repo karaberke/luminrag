@@ -9,12 +9,15 @@ import {
 } from 'react'
 import type { QueryRoutingMode } from '../types'
 import type { PdfRanking, QuerySettings } from '../utils/query'
+import AnswerModelPicker from './AnswerModelPicker'
+import { useComposerPanel } from './useComposerPanel'
 import './controls.css'
 
 export type RoutingMode = QueryRoutingMode
 
 interface Props {
   onSubmit: (query: string) => void
+  onConnect: () => void
   options: QuerySettings
   onOptionsChange: (options: QuerySettings) => void
   loading: boolean
@@ -28,19 +31,15 @@ const ROUTING_LABELS: Record<RoutingMode, string> = {
 }
 
 const PDF_RANKING: Record<PdfRanking, { label: string; description: string }> = {
-  auto: { label: 'Automatic', description: 'By default, LuminRAG picks the best matches for your question.' },
-  all: { label: 'All documents', description: 'LuminRAG will try to include a passage from each document.' },
+  auto: { label: 'Automatic', description: 'Auto picks the best matches. Turn this on to look for a passage from each file.' },
+  all: { label: 'All documents', description: 'Look for one passage from each document before adding more from the same one. The answer may cite fewer files.' },
   relevance: { label: 'Relevance', description: 'Use the closest matches, even when they come from one document.' },
   balanced: { label: 'Balanced', description: 'Favor different documents when passages are equally relevant.' },
 }
 
-const ANSWER_MODES = [
-  { value: 'fast', label: 'Fast' },
-  { value: 'thorough', label: 'Thorough' },
-] as const
-
 export default function QueryInput({
   onSubmit,
+  onConnect,
   options,
   onOptionsChange,
   loading,
@@ -58,7 +57,7 @@ export default function QueryInput({
   const pdfRankingId = baseId + '-pdf-ranking'
   const relevancyId = baseId + '-relevancy'
   const maxSourcesId = baseId + '-max-sources'
-  const { routingMode, queryMode, pdfRanking = 'auto', maxSources } = options
+  const { answerModel, routingMode, queryMode, pdfRanking = 'auto', maxSources } = options
   const relevancyPercent = Math.round((options.minRelevancy ?? 0) * 100)
   const relevancyLabel = relevancyPercent === 0 ? 'Off' : relevancyPercent + '%'
 
@@ -69,40 +68,7 @@ export default function QueryInput({
     field.style.height = Math.min(field.scrollHeight, 160) + 'px'
   }, [value])
 
-  useLayoutEffect(() => {
-    const panel = panelRef.current
-    const anchor = optionsTriggerRef.current
-    const form = anchor?.form
-    if (!showOptions || !panel || !anchor || !form) return
-    const container = anchor.closest('.reading-feed, main')
-    const viewport = window.visualViewport
-    const place = () => {
-      const bounds = container?.getBoundingClientRect()
-      const top = Math.max(bounds?.top ?? 0, viewport?.offsetTop ?? 0)
-      const bottom = Math.min(bounds?.bottom ?? window.innerHeight, (viewport?.offsetTop ?? 0) + (viewport?.height ?? window.innerHeight))
-      const button = anchor.getBoundingClientRect()
-      const composer = form.getBoundingClientRect()
-      const above = button.top - top - 12
-      const below = bottom - composer.bottom - 12
-      const openAbove = below < panel.scrollHeight + 2 && above >= below
-      panel.style.top = openAbove ? 'auto' : 'calc(100% + 6px)'
-      panel.style.bottom = openAbove ? composer.bottom - button.top + 6 + 'px' : 'auto'
-      panel.style.maxHeight = Math.max(0, openAbove ? above : below) + 'px'
-    }
-    place()
-    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(place)
-    observer?.observe(form)
-    for (const child of panel.children) observer?.observe(child)
-    container?.addEventListener('scroll', place)
-    window.addEventListener('resize', place)
-    viewport?.addEventListener('resize', place)
-    return () => {
-      observer?.disconnect()
-      container?.removeEventListener('scroll', place)
-      window.removeEventListener('resize', place)
-      viewport?.removeEventListener('resize', place)
-    }
-  }, [showOptions])
+  useComposerPanel(showOptions, optionsTriggerRef, panelRef)
 
   useEffect(() => {
     if (!showOptions) return
@@ -148,6 +114,10 @@ export default function QueryInput({
     }
   }
   const activeChips = []
+  if (queryMode === 'thorough') activeChips.push({
+    label: 'Verify answers',
+    remove: () => onOptionsChange({ ...options, queryMode: 'fast' }),
+  })
   if (pdfRanking !== 'auto') activeChips.push({
     label: PDF_RANKING[pdfRanking].label,
     remove: () => onOptionsChange({ ...options, pdfRanking: 'auto' }),
@@ -206,15 +176,18 @@ export default function QueryInput({
 
         <div className="reader-toolbar">
           <div className="reader-controls">
-            <div className="reader-segmented" role="group" aria-label="Answer mode">
-              {ANSWER_MODES.map(mode => (
-                <button key={mode.value} type="button" className="reader-segment-btn"
-                  aria-pressed={queryMode === mode.value}
-                  onClick={() => onOptionsChange({ ...options, queryMode: mode.value })}>
-                  {mode.label}
-                </button>
-              ))}
-            </div>
+            {answerModel ? (
+              <AnswerModelPicker
+                provider={answerModel.provider}
+                current={answerModel.id}
+                disabled={loading}
+                onChange={id => onOptionsChange({ ...options, answerModel: { provider: answerModel.provider, id } })}
+              />
+            ) : (
+              <button type="button" className="reader-options-trigger" onClick={onConnect} disabled={loading}>
+                Server default
+              </button>
+            )}
 
             <div ref={optionsRef}>
               <button
@@ -241,13 +214,22 @@ export default function QueryInput({
                   role="region"
                   aria-label="Source options"
                 >
-                  <label className="reader-all-documents">
+                  <label className="reader-option-check">
                     <span id={baseId + '-all'}>Include all documents</span>
                     <input type="checkbox" aria-labelledby={baseId + '-all'} aria-describedby={sourceHintId}
                       checked={pdfRanking === 'all'}
                       onChange={event => onOptionsChange({ ...options, pdfRanking: event.currentTarget.checked ? 'all' : 'auto' })} />
                     <span id={sourceHintId} className="reader-options-hint" aria-live="polite">
                       {PDF_RANKING[pdfRanking].description}
+                    </span>
+                  </label>
+                  <label className="reader-option-check">
+                    <span id={baseId + '-verify'}>Verify answers</span>
+                    <input type="checkbox" aria-labelledby={baseId + '-verify'} aria-describedby={baseId + '-verify-hint'}
+                      checked={queryMode === 'thorough'}
+                      onChange={event => onOptionsChange({ ...options, queryMode: event.target.checked ? 'thorough' : 'fast' })} />
+                    <span id={baseId + '-verify-hint'} className="reader-options-hint">
+                      Check the answer against your sources before showing it. This takes longer and uses more tokens.
                     </span>
                   </label>
                   <details className="reader-advanced">
